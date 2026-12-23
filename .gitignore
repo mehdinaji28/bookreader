@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets and local settings
+.env
+# Claude Code setup: kept local for now (not ready to publish)
+.claude/
+CLAUDE.md
+
+# Uploaded books and generated data (never committed)
+uploads/
+backend/uploads/
+backend/data/
+
+# Frontend (frontend/.gitignore covers the rest)
+node_modules/
+frontend/dist/
