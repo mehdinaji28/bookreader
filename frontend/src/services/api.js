@@ -27,6 +27,11 @@ export function errorMessage(err) {
   return err?.message || String(err);
 }
 
+// Stream errors carry the backend's OLLAMA_DOWN message without an HTTP status.
+export function isOllamaDown(err) {
+  return err?.response?.status === 503 || errorMessage(err).includes('ollama serve');
+}
+
 // Whether the user cancelled the request (stop button), so no error is shown.
 export function isAbort(err) {
   return err?.name === 'AbortError' || err?.name === 'CanceledError' || axios.isCancel(err);

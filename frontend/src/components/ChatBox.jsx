@@ -1,7 +1,10 @@
 import { useState, useRef, useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { FiSend, FiLoader, FiTrash2, FiMessageSquare, FiX } from 'react-icons/fi';
+import { FiSend, FiTrash2, FiX } from 'react-icons/fi';
+import { fa } from '../lib/ui';
 
+// Chat about the page or the selected text. Task 15 of docs/ideas/redesign turns
+// this column into a closable drawer; until then it only takes the new look.
 export default function ChatBox({ selectedText, onClearSelectedText, onChat, loading }) {
   const [question, setQuestion] = useState('');
   const [messages, setMessages] = useState([]);
@@ -23,9 +26,10 @@ export default function ChatBox({ selectedText, onClearSelectedText, onChat, loa
       const answer = await onChat(selectedText || '', currentQ);
       setMessages((prev) => [...prev, { role: 'ai', content: answer }]);
     } catch (err) {
+      // the error stays inside the chat, never in a translation
       setMessages((prev) => [
         ...prev,
-        { role: 'ai', content: '❌ خطا در دریافت پاسخ: ' + (err?.message || 'نامشخص'), error: true },
+        { role: 'ai', content: 'پاسخی نیامد: ' + (err?.message || 'خطای نامشخص'), error: true },
       ]);
     }
   };
@@ -38,134 +42,99 @@ export default function ChatBox({ selectedText, onClearSelectedText, onChat, loa
   };
 
   return (
-    <div className="flex flex-col h-full bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 overflow-hidden">
-      {/* هدر */}
-      <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/80">
-        <div className="flex items-center gap-1.5">
-          <FiMessageSquare className="text-blue-500" size={15} />
-          <h2 className="text-xs font-bold text-gray-700 dark:text-gray-200">
-            گفتگو با هوش مصنوعی
-          </h2>
-        </div>
+    <aside aria-label="گفتگو با متن" className="w-[336px] shrink-0 flex flex-col bg-bar border-r border-line max-[1000px]:hidden">
+      <div className="flex items-center justify-between py-2.5 pr-4 pl-2.5 border-b border-line min-h-[52px]">
+        <h2 className="m-0 text-sm font-semibold">گفتگو با متن</h2>
         {messages.length > 0 && (
           <button
+            type="button"
             onClick={() => setMessages([])}
-            className="p-1 rounded hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400 hover:text-red-500 transition-colors"
-            title="پاک کردن تاریخچه چت"
+            aria-label="پاک کردن گفتگو"
+            title="پاک کردن گفتگو"
+            className="w-9 h-9 rounded-lg flex items-center justify-center text-ink-2 hover:bg-sunken"
           >
-            <FiTrash2 size={13} />
+            <FiTrash2 size={14} aria-hidden="true" />
           </button>
         )}
       </div>
 
-      {/* بخش نمایش متن انتخابی کاربر + دکمه حذف */}
-      {selectedText ? (
-        <div className="mx-3 mt-3 p-2.5 bg-blue-50/80 dark:bg-blue-900/30 rounded-lg border border-blue-200 dark:border-blue-800/60 shadow-xs relative">
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300">
-              📌 متن انتخاب‌شده:
-            </span>
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] text-blue-500 dark:text-blue-400">
-                {selectedText.length} کاراکتر
-              </span>
+      <div className="flex-1 overflow-auto p-4 flex flex-col gap-3">
+        {selectedText ? (
+          <div className="p-3 rounded-xl bg-honey-soft border border-honey-line">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-xs text-honey-ink">دربارهٔ این بخش · {fa(selectedText.length)} نویسه</span>
               <button
+                type="button"
                 onClick={onClearSelectedText}
-                className="p-0.5 rounded-full hover:bg-blue-200 dark:hover:bg-blue-800 text-blue-700 dark:text-blue-300 transition-colors"
-                title="حذف متن انتخابی"
+                aria-label="حذف متن انتخاب‌شده"
+                className="w-7 h-7 -my-1 rounded-md flex items-center justify-center text-honey-ink hover:bg-surface"
               >
-                <FiX size={13} />
+                <FiX size={13} aria-hidden="true" />
               </button>
             </div>
-          </div>
-          <p className="text-xs text-gray-700 dark:text-gray-300 line-clamp-3 leading-relaxed" dir="auto">
-            "{selectedText}"
-          </p>
-        </div>
-      ) : (
-        <div className="mx-3 mt-3 p-2 bg-gray-50 dark:bg-gray-700/40 rounded-lg border border-dashed border-gray-300 dark:border-gray-600 text-center">
-          <p className="text-[11px] text-gray-500 dark:text-gray-400">
-            می‌توانید متنی را انتخاب کنید یا مستقیماً درباره صفحه سوال بپرسید.
-          </p>
-        </div>
-      )}
-
-      {/* پیام‌ها */}
-      <div className="flex-1 overflow-auto p-3 space-y-3">
-        {messages.length === 0 && (
-          <div className="flex flex-col items-center justify-center h-full text-gray-400 dark:text-gray-500 text-center gap-2">
-            <span className="text-3xl">💬</span>
-            <p className="text-xs font-medium text-gray-600 dark:text-gray-400">
-              دستیار تحلیل متن و اصطلاحات
-            </p>
-            <p className="text-[11px] max-w-[200px] text-gray-400">
-              درباره مفهوم متن یا اصطلاحات این صفحه سوال بپرسید.
+            <p dir="auto" className="m-0 text-sm text-ink-body line-clamp-3 leading-relaxed">
+              «{selectedText}»
             </p>
           </div>
+        ) : (
+          messages.length === 0 && (
+            <p className="m-auto text-center text-[13px] leading-[1.9] text-muted max-w-[220px]">
+              متنی را انتخاب کنید یا مستقیم دربارهٔ این صفحه بپرسید.
+            </p>
+          )
         )}
 
         {messages.map((msg, i) => (
           <div
             key={i}
-            className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+            dir="auto"
+            className={
+              msg.role === 'user'
+                ? 'self-start max-w-[88%] px-3.5 py-2.5 rounded-[14px] rounded-bl-[4px] bg-ink text-page text-[13.5px] leading-[1.8]'
+                : msg.error
+                  ? 'self-end max-w-[92%] px-3.5 py-3 rounded-[14px] rounded-br-[4px] bg-danger-soft border border-danger-line text-danger-ink text-[13.5px] leading-[1.9]'
+                  : 'self-end max-w-[92%] px-3.5 py-3 rounded-[14px] rounded-br-[4px] bg-surface border border-line text-ink-body text-[13.5px] leading-[1.9]'
+            }
+            role={msg.error ? 'alert' : undefined}
           >
-            <div
-              className={`max-w-[90%] px-3 py-2 rounded-2xl text-xs leading-relaxed ${
-                msg.role === 'user'
-                  ? 'bg-blue-600 text-white rounded-br-xs'
-                  : 'bg-gray-100 dark:bg-gray-700/80 text-gray-800 dark:text-gray-200 rounded-bl-xs shadow-xs'
-              }`}
-              dir="auto"
-            >
-              {msg.role === 'user' ? (
-                <span>{msg.content}</span>
-              ) : (
-                <div className="prose prose-xs dark:prose-invert max-w-none">
-                  <ReactMarkdown>{msg.content}</ReactMarkdown>
-                </div>
-              )}
-            </div>
+            {msg.role === 'user' || msg.error ? msg.content : <ReactMarkdown>{msg.content}</ReactMarkdown>}
           </div>
         ))}
 
         {loading && (
-          <div className="flex justify-start">
-            <div className="flex items-center gap-2 px-3 py-2 rounded-2xl bg-gray-100 dark:bg-gray-700/80 text-gray-500 text-xs">
-              <FiLoader size={13} className="animate-spin text-blue-500" />
-              <span>در حال اندیشیدن...</span>
-            </div>
+          <div className="self-end flex flex-col gap-1.5 w-3/4" aria-label="در حال آماده شدن پاسخ">
+            <span className="block h-2.5 w-[92%] rounded-md bg-sunken animate-pulse-soft" />
+            <span className="block h-2.5 w-[64%] rounded-md bg-sunken animate-pulse-soft" />
           </div>
         )}
         <div ref={messagesEndRef} />
       </div>
 
-      {/* ورودی سوال */}
-      <div className="p-2.5 border-t border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/80">
-        <div className="flex items-end gap-1.5">
+      <div className="px-4 pt-3 pb-4">
+        <div className="flex items-end gap-2 p-1.5 rounded-[14px] bg-surface border border-field">
+          <label htmlFor="chat-question" className="sr-only">پرسش</label>
           <textarea
+            id="chat-question"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={
-              selectedText
-                ? 'سوال درباره متن انتخاب‌شده...'
-                : 'سوال درباره محتوای این صفحه...'
-            }
+            placeholder={selectedText ? 'دربارهٔ این بخش بپرسید…' : 'دربارهٔ این صفحه بپرسید…'}
             disabled={loading}
-            rows={1}
+            rows={2}
             dir="auto"
-            className="flex-1 resize-none px-3 py-2 text-xs rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-200 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 max-h-24"
+            className="flex-1 resize-none bg-transparent border-0 px-2 py-1.5 text-[13.5px] leading-[1.8] text-ink placeholder:text-muted focus-visible:outline-none disabled:opacity-50"
           />
           <button
+            type="button"
             onClick={handleSend}
             disabled={!question.trim() || loading}
-            className="p-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 text-white transition-colors shadow-xs"
-            title="ارسال سوال"
+            aria-label="فرستادن"
+            className="w-10 h-10 rounded-[10px] bg-accent text-on-accent flex items-center justify-center disabled:opacity-40"
           >
-            <FiSend size={14} />
+            <FiSend size={16} className="-scale-x-100" aria-hidden="true" />
           </button>
         </div>
       </div>
-    </div>
+    </aside>
   );
 }

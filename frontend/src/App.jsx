@@ -1,10 +1,16 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { FiTrash2 } from 'react-icons/fi';
-import Toolbar from './components/Toolbar';
-import DocumentViewer from './components/DocumentViewer';
-import TranslationPanel from './components/TranslationPanel';
+import { FiColumns } from 'react-icons/fi';
+import AppHeader from './components/AppHeader';
+import SideNav from './components/SideNav';
+import Welcome, { fileProblem } from './components/Welcome';
+import SourcePane from './components/SourcePane';
+import TranslationPane from './components/TranslationPane';
+import PagePill from './components/PagePill';
+import TextSettings, { DEFAULT_TEXT_SETTINGS, textSettingsStyle } from './components/TextSettings';
 import ChatBox from './components/ChatBox';
 import ErrorBar from './components/ErrorBar';
+import ConfirmDialog from './components/ConfirmDialog';
+import { useStoredState } from './lib/ui';
 import {
   uploadFile,
   deleteDocument,
@@ -16,13 +22,22 @@ import {
   getLanguages,
   errorMessage,
   isAbort,
+  isOllamaDown,
 } from './services/api';
 
+const READING_MODES = [
+  ['side', 'کنار هم'],
+  ['inter', 'یک‌درمیان'],
+  ['only', 'فقط ترجمه'],
+];
+
 export default function App() {
-  // ─── تم و تنظیمات پایه ───────────────────────────────────
+  // ─── Theme and settings ──────────────────────────────────
   const [dark, setDark] = useState(() => localStorage.getItem('dark') === 'true');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(''); // document-level errors (ErrorBar)
   const [models, setModels] = useState([]);
+  const [defaultModel, setDefaultModel] = useState('');
+  const [modelsState, setModelsState] = useState('loading'); // 'loading' | 'ok' | 'offline'
   // the last model the user picked survives a page refresh
   const [selectedModel, setSelectedModel] = useState(() => localStorage.getItem('model') || '');
   const [languages, setLanguages] = useState({
@@ -34,7 +49,13 @@ export default function App() {
   });
   const [targetLang, setTargetLang] = useState('fa');
 
-  // ─── وضعیت سند و صفحات ──────────────────────────────────
+  // Reading preferences, kept across refreshes
+  const [readingMode, setReadingMode] = useStoredState('readingMode', 'side');
+  const [panesSwapped, setPanesSwapped] = useStoredState('panesSwapped', false);
+  const [textSettings, setTextSettings] = useStoredState('textSettings', DEFAULT_TEXT_SETTINGS);
+  const [sourceView, setSourceView] = useState('text'); // 'text' | 'image'
+
+  // ─── Document and pages ──────────────────────────────────
   const [docId, setDocId] = useState(null);
   // The open document's id, readable inside async code. A reply that arrives
   // for another id (the document was deleted or replaced meanwhile) is ignored.
@@ -43,20 +64,26 @@ export default function App() {
   const [currentPage, setCurrentPage] = useState(1);
   const [pageData, setPageData] = useState(null);
   const [pageLoading, setPageLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const fileInputRef = useRef(null);
 
-  // حافظه متن صفحات اصلی برای استخراج کانتکست مرز صفحات
+  // Source text of pages already read, for the context across page borders
   const pageTextsRef = useRef({});
 
-  // ─── حافظه کش ترجمه صفحات (ماندگاری بین صفحات) ────────────
-  const [translationsCache, setTranslationsCache] = useState({});
-  const [translateLoading, setTranslateLoading] = useState(false);
-  const [actionType, setActionType] = useState(null); // 'translate' | 'refine' | null
+  // ─── Translations, per "<page>_<lang>" ───────────────────
+  // { text, kind: 'raw' | 'refined' | 'edited', prev: { text, kind } | null }
+  const [translations, setTranslations] = useState({});
+  // Errors shown inside the translation pane: { message, down, action }
+  const [pageErrors, setPageErrors] = useState({});
+  // The one job using the model: { key, action: 'translate' | 'refine' } or null
+  const [busy, setBusy] = useState(null);
   const abortControllerRef = useRef(null);
 
-  // ترجمه فعال برای صفحه و زبان جاری
-  const activeTranslation = translationsCache[`${currentPage}_${targetLang}`] || '';
+  const cacheKey = `${currentPage}_${targetLang}`;
+  const activeEntry = translations[cacheKey];
 
-  // ─── وضعیت گفتگو (Chat) ──────────────────────────────────
+  // ─── Chat ────────────────────────────────────────────────
   const [selectedText, setSelectedText] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
 
@@ -67,21 +94,30 @@ export default function App() {
     localStorage.setItem('dark', dark);
   }, [dark]);
 
-  // دریافت مدل‌ها و زبان‌های فعال از سرور
-  useEffect(() => {
+  // Installed models from Ollama (again after "try again" on a connection error)
+  const loadModels = useCallback(() => {
+    setModelsState('loading');
     getModels()
-      .then(({ models: installed, default: defaultModel }) => {
+      .then(({ models: installed, default: fallback }) => {
         setModels(installed);
+        setDefaultModel(fallback);
+        setModelsState('ok');
         // keep the remembered model if it is still installed; otherwise the
         // default from backend/.env (if that is missing too, the backend says
         // which model to pull when the user translates)
-        setSelectedModel((saved) => (saved && installed.includes(saved) ? saved : defaultModel));
+        setSelectedModel((saved) => (saved && installed.includes(saved) ? saved : fallback));
         if (installed.length === 0) {
-          setError('هیچ مدلی در Ollama نصب نیست. یک مدل نصب کنید: ollama pull ' + defaultModel);
+          setError('هیچ مدلی در Ollama نصب نیست. یک مدل نصب کنید: ollama pull ' + fallback);
         }
       })
-      .catch((err) => setError('فهرست مدل‌ها گرفته نشد: ' + errorMessage(err)));
+      .catch((err) => {
+        setModelsState('offline');
+        setError('فهرست مدل‌ها گرفته نشد: ' + errorMessage(err));
+      });
+  }, []);
 
+  useEffect(() => {
+    loadModels();
     getLanguages()
       .then((langs) => {
         if (langs && Object.keys(langs).length > 0) {
@@ -89,17 +125,16 @@ export default function App() {
         }
       })
       .catch((err) => console.error('Error fetching languages:', err));
-  }, []);
+  }, [loadModels]);
 
   useEffect(() => {
     if (selectedModel) localStorage.setItem('model', selectedModel);
   }, [selectedModel]);
 
-  // بارگذاری صفحه جاری
+  // Load the current page
   const loadPage = useCallback(async (dId, page) => {
     if (!dId) return;
     setPageLoading(true);
-    setActionType(null);
     try {
       const data = await getPageContent(dId, page);
       if (docIdRef.current !== dId) return;
@@ -120,33 +155,49 @@ export default function App() {
     if (docId) loadPage(docId, currentPage);
   }, [docId, currentPage, loadPage]);
 
-  // ─── Handlers ────────────────────────────────────────────
+  // ─── Model status for the header chip ────────────────────
+  let modelStatus = 'ready';
+  if (modelsState === 'loading') modelStatus = 'loading';
+  else if (modelsState === 'offline') modelStatus = 'offline';
+  else if (selectedModel && !models.includes(selectedModel)) modelStatus = 'missing';
+  else if (busy?.action === 'translate' && !translations[busy.key]?.text) modelStatus = 'preparing';
+
+  // ─── Document handlers ───────────────────────────────────
 
   const handleFileSelect = async (file) => {
+    const problem = fileProblem(file);
+    if (problem) {
+      setError(problem);
+      return;
+    }
     try {
-      setPageLoading(true);
+      setUploading(true);
+      setError('');
       const info = await uploadFile(file);
+      abortControllerRef.current?.abort(); // a job for the previous document stops
+      abortControllerRef.current = null;
+      setBusy(null);
       docIdRef.current = info.document_id;
       setDocId(info.document_id);
       setDocInfo(info);
+      setPageData(null);
       setCurrentPage(1);
-      setTranslationsCache({}); // پاک‌سازی کش فقط برای سند جدید
+      setTranslations({}); // the cache belongs to one document
+      setPageErrors({});
       pageTextsRef.current = {};
       setSelectedText('');
+      setSourceView('text');
     } catch (err) {
       setError('خطا در بارگذاری فایل: ' + errorMessage(err));
     } finally {
-      setPageLoading(false);
+      setUploading(false);
     }
   };
 
-  // حذف سند فعلی از سرور (فایل و رکورد)، فقط با تأیید کاربر
+  // Delete the open document from the server (file and record), after the dialog
   const handleDeleteDocument = async () => {
+    setConfirmDelete(false);
     if (!docId) return;
-    const ok = window.confirm(
-      `«${docInfo?.filename}» از سرور پاک شود؟\nفایل آپلودشده و ترجمه‌های این جلسه از بین می‌روند.`
-    );
-    if (!ok) return;
     try {
       await deleteDocument(docId);
     } catch (err) {
@@ -163,13 +214,16 @@ export default function App() {
   // (409) leaves the translation running.
   const closeDocument = () => {
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setBusy(null);
     docIdRef.current = null;
     setDocId(null);
     setDocInfo(null);
     setPageData(null);
     setPageLoading(false); // a page that was still loading will be ignored
     setCurrentPage(1);
-    setTranslationsCache({});
+    setTranslations({});
+    setPageErrors({});
     pageTextsRef.current = {};
     setSelectedText('');
   };
@@ -180,13 +234,30 @@ export default function App() {
     }
   };
 
-  // دریافت کانتکست انتهای صفحه قبل و ابتدای صفحه بعد
+  // ─── Translation handlers ────────────────────────────────
+
+  const setEntry = (key, entry) =>
+    setTranslations((prev) => {
+      const next = { ...prev };
+      if (entry) next[key] = entry;
+      else delete next[key];
+      return next;
+    });
+
+  const setPageError = (key, value) =>
+    setPageErrors((prev) => {
+      const next = { ...prev };
+      if (value) next[key] = value;
+      else delete next[key];
+      return next;
+    });
+
+  // End of the previous page and start of the next one, for split sentences
   const getBoundaryContext = async () => {
     const dId = docId;
     let prevContext = '';
     let nextContext = '';
 
-    // متن انتهای صفحه قبل (فقط متن، بدون رندر تصویر)
     if (currentPage > 1) {
       let prevText = pageTextsRef.current[currentPage - 1];
       if (!prevText && docId) {
@@ -201,7 +272,6 @@ export default function App() {
       }
     }
 
-    // متن ابتدای صفحه بعد (فقط متن، بدون رندر تصویر)
     if (docInfo && currentPage < docInfo.total_pages) {
       let nextText = pageTextsRef.current[currentPage + 1];
       if (!nextText && docId) {
@@ -219,7 +289,7 @@ export default function App() {
     return { prevContext, nextContext };
   };
 
-  // استریم زنده ترجمه (کلمه‌به‌کلمه و با درک جملات شکسته بین صفحات)
+  // Live stream of the page's translation
   const handleTranslate = async () => {
     if (!pageData?.text) return;
 
@@ -231,16 +301,11 @@ export default function App() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    setTranslateLoading(true);
-    setActionType('translate');
-    setError('');
-
-    // پاک کردن موقت ترجمه صفحه جاری برای شروع استریم نو
-    const cacheKey = `${currentPage}_${targetLang}`;
-    setTranslationsCache((prev) => ({
-      ...prev,
-      [cacheKey]: '',
-    }));
+    const key = cacheKey;
+    const before = translations[key]; // restored if this run fails
+    setBusy({ key, action: 'translate' });
+    setPageError(key, null);
+    setEntry(key, { text: '', kind: 'raw', prev: null });
 
     try {
       const { prevContext, nextContext } = await getBoundaryContext();
@@ -253,27 +318,18 @@ export default function App() {
         prevContext,
         nextContext,
         signal: controller.signal,
-        onChunk: (accumulated) => {
-          setTranslationsCache((prev) => ({
-            ...prev,
-            [cacheKey]: accumulated,
-          }));
-        },
+        onChunk: (accumulated) => setEntry(key, { text: accumulated, kind: 'raw', prev: null }),
       });
     } catch (err) {
       if (!isAbort(err)) {
-        // a half-finished translation that ended in an error is not kept
-        setTranslationsCache((prev) => {
-          const next = { ...prev };
-          delete next[cacheKey];
-          return next;
-        });
-        setError('خطا در ترجمه: ' + errorMessage(err));
+        // a half-finished translation that ended in an error is not kept;
+        // the translation from before this run comes back
+        setEntry(key, before);
+        setPageError(key, { message: errorMessage(err), down: isOllamaDown(err), action: 'translate' });
       }
     } finally {
       if (abortControllerRef.current === controller) {
-        setTranslateLoading(false);
-        setActionType(null);
+        setBusy(null);
         abortControllerRef.current = null;
       }
     }
@@ -283,54 +339,74 @@ export default function App() {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
-      setTranslateLoading(false);
-      setActionType(null);
+      setBusy(null);
     }
   };
 
-  // ویرایش و بازنویسی پیشرفته ترجمه (Refine)
+  // "Make it smoother": the model rewrites the translation; the old one is kept
   const handleRefine = async () => {
-    if (!pageData?.text || !activeTranslation) return;
+    const current = translations[cacheKey];
+    if (!pageData?.text || !current?.text) return;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
     // the same stop button cancels a refine too
     const controller = new AbortController();
     abortControllerRef.current = controller;
-    setTranslateLoading(true);
-    setActionType('refine');
-    setError('');
+    const key = cacheKey;
+    setBusy({ key, action: 'refine' });
+    setPageError(key, null);
     try {
       const result = await refineTranslation(
         pageData.text,
-        activeTranslation,
+        current.text,
         targetLang,
         selectedModel,
         controller.signal
       );
-      setTranslationsCache((prev) => ({
-        ...prev,
-        [`${currentPage}_${targetLang}`]: result.translated_text,
-      }));
+      setEntry(key, {
+        text: result.translated_text,
+        kind: 'refined',
+        prev: { text: current.text, kind: current.kind },
+      });
     } catch (err) {
       if (!isAbort(err)) {
-        setError('خطا در ویرایش ترجمه: ' + errorMessage(err));
+        setPageError(key, { message: errorMessage(err), down: isOllamaDown(err), action: 'refine' });
       }
     } finally {
       if (abortControllerRef.current === controller) {
-        setTranslateLoading(false);
-        setActionType(null);
+        setBusy(null);
         abortControllerRef.current = null;
       }
     }
   };
 
-  const handleTextSelect = (text) => {
-    setSelectedText(text);
+  // Back to the version before the last refine or manual edit
+  const handleUndo = () => {
+    const current = translations[cacheKey];
+    if (current?.prev) setEntry(cacheKey, { ...current.prev, prev: null });
   };
 
-  const handleClearSelectedText = () => {
-    setSelectedText('');
+  const handleSaveEdit = (text) => {
+    const current = translations[cacheKey];
+    setEntry(cacheKey, {
+      text,
+      kind: 'edited',
+      prev: current ? { text: current.text, kind: current.kind } : null,
+    });
+  };
+
+  const handleRetry = () => {
+    const err = pageErrors[cacheKey];
+    if (err?.down) loadModels(); // Ollama may be back: read the model list again
+    if (err?.action === 'refine') handleRefine();
+    else handleTranslate();
+  };
+
+  // ─── Chat handlers ───────────────────────────────────────
+
+  const handleTextSelect = (text) => {
+    setSelectedText(text);
   };
 
   const handleChat = async (text, question) => {
@@ -345,86 +421,169 @@ export default function App() {
     }
   };
 
+  // ─── Layout ──────────────────────────────────────────────
+
+  const busyHere = busy?.key === cacheKey ? busy.action : null;
+  const totalPages = docInfo?.total_pages || 0;
+
+  const translationPane = (layout) => (
+    <TranslationPane
+      key={cacheKey} // a page's edit box does not follow the user to another page
+      entry={activeEntry}
+      busy={busyHere}
+      error={pageErrors[cacheKey]}
+      sourceText={pageData?.text || ''}
+      showSource={readingMode === 'inter'}
+      layout={layout}
+      targetLang={targetLang}
+      canGoNext={currentPage < totalPages}
+      pageLoading={pageLoading}
+      onTranslate={handleTranslate}
+      onRefine={handleRefine}
+      onStop={handleStopTranslation}
+      onUndo={handleUndo}
+      onSaveEdit={handleSaveEdit}
+      onRetry={handleRetry}
+      onDismissError={() => setPageError(cacheKey, null)}
+      onNext={() => handlePageChange(currentPage + 1)}
+      onTextSelect={handleTextSelect}
+    />
+  );
+
+  const sourcePane = (
+    <SourcePane
+      pageData={pageData}
+      currentPage={currentPage}
+      loading={pageLoading}
+      view={sourceView}
+      onViewChange={setSourceView}
+      onTextSelect={handleTextSelect}
+    />
+  );
+
   return (
-    <div className="h-screen flex flex-col bg-gray-100 dark:bg-gray-900 transition-colors font-sans select-none">
-      {/* نوار ابزار بالا */}
-      <Toolbar
-        onFileSelect={handleFileSelect}
-        models={models}
-        selectedModel={selectedModel}
-        onModelChange={setSelectedModel}
+    <div
+      className="h-screen flex flex-col bg-page text-ink font-sans select-none"
+      style={textSettingsStyle(textSettings)}
+    >
+      <AppHeader
+        docInfo={docInfo}
+        currentPage={currentPage}
+        onOpenNew={() => fileInputRef.current?.click()}
+        onDelete={() => setConfirmDelete(true)}
         languages={languages}
-        selectedLang={targetLang}
+        targetLang={targetLang}
         onLangChange={setTargetLang}
+        modelMenu={{ models, defaultModel, selectedModel, status: modelStatus, onSelect: setSelectedModel }}
         dark={dark}
         onToggleDark={() => setDark(!dark)}
       />
 
       <ErrorBar message={error} onClose={() => setError('')} />
 
-      {/* محیط اصلی ۳ ستونه */}
-      <main className="flex-1 flex gap-3 p-3 overflow-hidden select-text">
-        {/* ستون ۱: نمایش سند اصلی با کنترل متمرکز شماره صفحه در بالا */}
-        <section className="flex-1 min-w-0 h-full">
-          <DocumentViewer
-            pageData={pageData}
-            currentPage={currentPage}
-            totalPages={docInfo?.total_pages || 0}
-            onPageChange={handlePageChange}
-            onTextSelect={handleTextSelect}
-            loading={pageLoading}
-          />
-        </section>
+      {/* "Open a new document…" in the document menu */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".pdf,.docx,.epub"
+        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        onChange={(e) => {
+          if (e.target.files?.[0]) handleFileSelect(e.target.files[0]);
+          e.target.value = '';
+        }}
+      />
 
-        {/* ستون ۲: پنل ترجمه استریم زنده با حافظه کش صفحات */}
-        <section className="flex-1 min-w-0 h-full">
-          <TranslationPanel
-            translatedText={activeTranslation}
-            loading={translateLoading}
-            actionType={actionType}
-            onTranslate={handleTranslate}
-            onRefine={handleRefine}
-            onStop={handleStopTranslation}
-            onTextSelect={handleTextSelect}
-            targetLang={targetLang}
-          />
-        </section>
+      {docInfo ? (
+        <div className="flex-1 flex min-h-0">
+          <SideNav current="reading" />
 
-        {/* ستون ۳: چت‌باکس با هوش مصنوعی */}
-        <section className="w-84 flex-shrink-0 h-full">
+          <main className="flex-1 min-w-0 flex flex-col gap-2.5 px-5 py-3 overflow-auto select-text">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div role="group" aria-label="حالت خواندن" className="flex p-[3px] rounded-[10px] bg-segment">
+                {READING_MODES.map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={readingMode === mode}
+                    onClick={() => setReadingMode(mode)}
+                    className={`h-[34px] px-3.5 rounded-lg text-[13px] ${
+                      readingMode === mode ? 'bg-surface text-ink shadow-sm' : 'text-ink-2'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {readingMode === 'side' && (
+                  <button
+                    type="button"
+                    onClick={() => setPanesSwapped((s) => !s)}
+                    aria-label="جابه‌جایی پنل‌ها"
+                    aria-pressed={panesSwapped}
+                    title="جابه‌جایی جای متن اصلی و ترجمه"
+                    className="w-9 h-9 rounded-lg flex items-center justify-center text-ink-2 hover:bg-sunken"
+                  >
+                    <FiColumns size={17} aria-hidden="true" />
+                  </button>
+                )}
+                <TextSettings settings={textSettings} onChange={setTextSettings} />
+              </div>
+            </div>
+
+            {readingMode === 'side' ? (
+              <div className="flex-1 min-h-[420px] flex flex-wrap gap-3.5">
+                {panesSwapped ? (
+                  <>
+                    {translationPane('pane')}
+                    {sourcePane}
+                  </>
+                ) : (
+                  <>
+                    {sourcePane}
+                    {translationPane('pane')}
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="flex-1 min-h-[420px] flex">{translationPane('column')}</div>
+            )}
+
+            <PagePill
+              currentPage={currentPage}
+              totalPages={totalPages}
+              onPageChange={handlePageChange}
+              disabled={pageLoading}
+            />
+          </main>
+
           <ChatBox
             selectedText={selectedText}
-            onClearSelectedText={handleClearSelectedText}
+            onClearSelectedText={() => setSelectedText('')}
             onChat={handleChat}
             loading={chatLoading}
           />
-        </section>
-      </main>
-
-      {/* پاورقی وضعیت سند */}
-      {docInfo && (
-        <footer className="px-5 py-1.5 text-xs text-gray-500 dark:text-gray-400 border-t border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <span>📄 {docInfo.filename}</span>
-            <span>• نوع: {docInfo.file_type.toUpperCase()}</span>
-            <span>• تعداد کل صفحات: {docInfo.total_pages}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={handleDeleteDocument}
-              className="flex items-center gap-1 px-2 py-0.5 rounded text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/30"
-              title="فایل این سند از سرور پاک می‌شود"
-            >
-              <FiTrash2 size={12} />
-              حذف این سند
-            </button>
-            <span>|</span>
-            <span>مدل: <strong className="text-gray-700 dark:text-gray-200">{selectedModel}</strong></span>
-            <span>|</span>
-            <span>زبان مقصد: <strong className="text-blue-600 dark:text-blue-400">{languages[targetLang]?.name || targetLang}</strong></span>
-          </div>
-        </footer>
+        </div>
+      ) : (
+        <Welcome
+          onFile={handleFileSelect}
+          uploading={uploading}
+          modelName={selectedModel}
+          modelStatus={modelStatus}
+          targetName={languages[targetLang]?.name || targetLang}
+        />
       )}
+
+      <ConfirmDialog
+        open={confirmDelete}
+        title={`«${docInfo?.filename ?? ''}» حذف شود؟`}
+        body="فایل آپلودشده و ترجمه‌های این جلسه پاک می‌شوند و برگشت‌پذیر نیست."
+        confirmLabel="حذف کن"
+        onConfirm={handleDeleteDocument}
+        onCancel={() => setConfirmDelete(false)}
+      />
     </div>
   );
 }
