@@ -287,6 +287,7 @@ async def translate_stream(req: TranslateRequest):
                 model,
                 prev_context=req.prev_context or "",
                 next_context=req.next_context or "",
+                partial=req.partial or "",
             ):
                 yield event(type="token", text=token)
         except (httpx.ConnectError, ollama_service.OllamaUnavailable):

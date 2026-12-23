@@ -160,6 +160,7 @@ def _build_translation_prompt(
     target_name: str,
     prev_context: str = "",
     next_context: str = "",
+    partial: str = "",
 ) -> str:
     boundary_info = ""
     if prev_context or next_context:
@@ -175,7 +176,7 @@ def _build_translation_prompt(
             "Do NOT translate unrelated paragraphs from the other pages."
         )
 
-    return f"""You are an elite, highly skilled professional book translator and academic editor.
+    prompt = f"""You are an elite, highly skilled professional book translator and academic editor.
 
 Task: Translate the following text accurately into natural, fluent, and highly articulate {target_name}.
 
@@ -198,6 +199,14 @@ Text to translate:
 {text}
 
 Translation:"""
+    if partial.strip():
+        prompt += (
+            f"\nPartial translation already shown to the reader:\n{partial}\n\n"
+            "Continue exactly where the partial translation ends. Output only the "
+            "remaining translation, without repeating any previous text or adding a heading. "
+            f"Write only the continuation in {target_name}."
+        )
+    return prompt
 
 
 def _is_valid_translation(original_text: str, translated_text: str, target_lang: str) -> bool:
@@ -368,11 +377,12 @@ async def stream_translate(
     model: str | None = None,
     prev_context: str = "",
     next_context: str = "",
+    partial: str = "",
 ) -> AsyncGenerator[str, None]:
     """ترجمه استریمی پرسرعت با پشتیبانی از کانتکست مرز صفحات"""
     model = await _resolve_model(model)
     target_name = get_target_name(target_lang)
-    prompt = _build_translation_prompt(text, target_name, prev_context, next_context)
+    prompt = _build_translation_prompt(text, target_name, prev_context, next_context, partial)
 
     payload: dict = {
         "model": model,
