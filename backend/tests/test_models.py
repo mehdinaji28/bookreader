@@ -148,3 +148,42 @@ def test_newly_pulled_model_found_without_waiting(client, mock_ollama):
 
     assert response.status_code == 200
     assert calls["tags"] == 2
+
+
+OOM = "model requires more system memory (7.1 GiB) than is available (5.8 GiB)"
+
+
+def _ollama_refuses(request: httpx.Request) -> httpx.Response:
+    if request.url.path == "/api/generate":
+        return httpx.Response(500, json={"error": OOM})
+    return _ollama()(request)
+
+
+def test_ollama_error_body_is_shown(client, mock_ollama):
+    mock_ollama(_ollama_refuses)
+    model = "qwen3:4b-instruct"
+
+    responses = [
+        client.post("/api/translate", json={"text": "Hello", "model": model}),
+        client.post(
+            "/api/translate/refine",
+            json={"original_text": "Hello", "current_translation": "سلام", "model": model},
+        ),
+        client.post("/api/chat", json={"selected_text": "a", "question": "b", "model": model}),
+    ]
+
+    for response in responses:
+        assert response.status_code == 500
+        assert OOM in response.json()["detail"]
+
+
+def test_ollama_error_body_in_stream(client, mock_ollama):
+    mock_ollama(_ollama_refuses)
+
+    response = client.post(
+        "/api/translate/stream", json={"text": "Hello", "model": "qwen3:4b-instruct"}
+    )
+    events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+
+    assert events[-1]["type"] == "error"
+    assert OOM in events[-1]["message"]

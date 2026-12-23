@@ -23,6 +23,23 @@ class OllamaError(Exception):
     """Ollama answered with an error (for example out of memory)."""
 
 
+async def _raise_for_ollama_error(response: httpx.Response) -> None:
+    """Raise OllamaError with Ollama's own message when the answer is not 2xx.
+
+    Ollama explains a refusal in a JSON body, e.g. {"error": "model requires
+    more system memory ..."}; raise_for_status() would throw that away.
+    """
+    if response.is_success:
+        return
+    await response.aread()  # a stream's body is not read yet
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    message = body.get("error") if isinstance(body, dict) else None
+    raise OllamaError(message or f"Ollama answered {response.status_code}: {response.text[:200]}")
+
+
 # کش قابلیت تفکر مدل‌ها تا فقط برای مدل‌های thinking مثل gemma4 ارسال think=False انجام شود
 _thinking_support_cache: dict[str, bool] = {}
 
@@ -233,7 +250,7 @@ async def translate_text(
 
     async with httpx.AsyncClient(timeout=GENERATE_TIMEOUT, trust_env=False) as client:
         response = await client.post(f"{config.ollama_base_url()}/api/generate", json=payload)
-        response.raise_for_status()
+        await _raise_for_ollama_error(response)
         result = response.json()
         translated = result.get("response", "").strip()
 
@@ -297,7 +314,7 @@ POLISHED TRANSLATION:"""
 
     async with httpx.AsyncClient(timeout=GENERATE_TIMEOUT, trust_env=False) as client:
         response = await client.post(f"{config.ollama_base_url()}/api/generate", json=payload)
-        response.raise_for_status()
+        await _raise_for_ollama_error(response)
         result = response.json()
         return result.get("response", "").strip()
 
@@ -340,7 +357,7 @@ Instructions:
 
     async with httpx.AsyncClient(timeout=GENERATE_TIMEOUT, trust_env=False) as client:
         response = await client.post(f"{config.ollama_base_url()}/api/generate", json=payload)
-        response.raise_for_status()
+        await _raise_for_ollama_error(response)
         result = response.json()
         return result.get("response", "").strip()
 
@@ -377,7 +394,7 @@ async def stream_translate(
             f"{config.ollama_base_url()}/api/generate",
             json=payload,
         ) as response:
-            response.raise_for_status()
+            await _raise_for_ollama_error(response)
             async for line in response.aiter_lines():
                 if not line:
                     continue
