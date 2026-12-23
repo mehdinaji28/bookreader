@@ -54,3 +54,24 @@ def test_long_chapter_is_split(tmp_path):
     for paragraph in paragraphs:
         assert sum(paragraph.strip() in p for p in long_pages) == 1
     assert pages[-1].startswith("Short")
+
+
+def test_epub_keeps_all_text():
+    html = (
+        b"<html><body><h1>Ch 1</h1>"
+        b"<table><tr><td>Key term</td><td>Definition</td></tr></table>"
+        b"<div>Loose text<p>Inside para</p>Tail text</div>"
+        b"<dl><dt>Term</dt><dd>Meaning</dd></dl>"
+        b"<figure><img src='a.png'/><figcaption>Figure caption</figcaption></figure>"
+        b"<p>line1<br/>line2</p>"
+        b"<p>Some <em>inline</em> words</p>"
+        b"</body></html>"
+    )
+
+    text = "\n\n".join(epub_service._paragraphs(html))
+
+    for piece in ["Ch 1", "Key term", "Definition", "Loose text", "Inside para",
+                  "Tail text", "Term", "Meaning", "Figure caption"]:
+        assert piece in text
+    assert "line1\nline2" in text  # <br/> keeps its line break
+    assert "Some inline words" in text  # inline tags do not break a paragraph

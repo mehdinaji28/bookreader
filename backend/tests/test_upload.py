@@ -72,3 +72,24 @@ def test_delete_unknown_document_404(client):
     response = client.delete("/api/document/no-such-id")
 
     assert response.status_code == 404
+
+
+def test_delete_failure_keeps_document(client, tmp_upload_dir, monkeypatch):
+    doc_id = _upload(client).json()["document_id"]
+    real_unlink = Path.unlink
+
+    def locked(self, *args, **kwargs):
+        raise PermissionError(32, "The process cannot access the file")
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    failed = client.delete(f"/api/document/{doc_id}")
+
+    assert failed.status_code == 409
+    assert failed.json()["detail"]
+    assert client.get(f"/api/document/{doc_id}/info").status_code == 200  # still known
+
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    retried = client.delete(f"/api/document/{doc_id}")
+
+    assert retried.status_code == 200
+    assert list(tmp_upload_dir.iterdir()) == []

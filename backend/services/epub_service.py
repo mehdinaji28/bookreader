@@ -1,4 +1,6 @@
-from bs4 import BeautifulSoup
+import re
+
+from bs4 import BeautifulSoup, NavigableString, Tag
 from ebooklib import epub
 
 # A chapter longer than this is split into several pages, between paragraphs,
@@ -6,7 +8,14 @@ from ebooklib import epub
 # page holding one very long paragraph can still be longer than this.
 MAX_PAGE_CHARS = 3000
 
-_BLOCK_TAGS = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "div"]
+# Tags that start a new paragraph. Anything else (em, a, span...) is inline.
+_BLOCK_TAGS = {
+    "address", "article", "aside", "blockquote", "body", "caption", "dd", "div",
+    "dl", "dt", "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5",
+    "h6", "header", "hr", "li", "main", "nav", "ol", "p", "section", "table",
+    "td", "th", "tr", "ul",
+}
+_SKIP_TAGS = {"head", "script", "style", "title"}
 
 
 def load_epub_pages(file_path: str) -> list[str]:
@@ -35,16 +44,49 @@ def _is_nav(item) -> bool:
 
 
 def _paragraphs(html: bytes) -> list[str]:
-    """Text of each innermost block element (paragraph, heading, list item...)."""
+    """Every piece of text in the chapter, in order, grouped into paragraphs.
+
+    Walks all text nodes, so nothing is dropped: table cells, loose text
+    next to a block, captions. A block tag starts a new paragraph, <br> keeps
+    a line break, <pre> keeps its layout; other whitespace from the HTML
+    source collapses to single spaces, as a browser shows it.
+    """
     soup = BeautifulSoup(html, "html.parser")
-    blocks = [
-        el for el in soup.find_all(_BLOCK_TAGS)
-        if el.find(_BLOCK_TAGS) is None  # innermost only, so no text appears twice
-    ]
-    if not blocks:  # text straight in <body>, no block tags
-        return [line.strip() for line in soup.get_text("\n").splitlines() if line.strip()]
-    texts = (" ".join(el.get_text().split()) for el in blocks)
-    return [t for t in texts if t]
+    paragraphs: list[str] = []
+    buffer: list[str] = []
+
+    def flush() -> None:
+        lines = (" ".join(line.split()) for line in "".join(buffer).split("\n"))
+        text = "\n".join(line for line in lines if line)
+        buffer.clear()
+        if text:
+            paragraphs.append(text)
+
+    def walk(node) -> None:
+        for child in node.children:
+            if isinstance(child, NavigableString):
+                if type(child) is NavigableString:  # not a comment or doctype
+                    buffer.append(re.sub(r"\s+", " ", str(child)))
+                continue
+            if not isinstance(child, Tag) or child.name in _SKIP_TAGS:
+                continue
+            if child.name == "br":
+                buffer.append("\n")
+            elif child.name == "pre":
+                flush()
+                text = child.get_text().strip("\n")
+                if text.strip():
+                    paragraphs.append(text)
+            elif child.name in _BLOCK_TAGS:
+                flush()
+                walk(child)
+                flush()
+            else:
+                walk(child)
+
+    walk(soup.body or soup)
+    flush()
+    return paragraphs
 
 
 def _split(paragraphs: list[str]) -> list[str]:

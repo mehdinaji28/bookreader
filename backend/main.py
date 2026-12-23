@@ -45,6 +45,14 @@ SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".epub"}
 OLLAMA_DOWN = "ارتباط با Ollama برقرار نشد. مطمئن شوید Ollama در حال اجراست (ollama serve)."
 
 
+
+def ollama_timeout(seconds: float) -> str:
+    return (
+        f"Ollama در {seconds:g} ثانیه جواب نداد. شاید مدل هنوز در حال بارگذاری است "
+        "یا برای این GPU سنگین است؛ دوباره امتحان کنید یا مدل کوچک‌تری انتخاب کنید."
+    )
+
+
 @contextmanager
 def ollama_errors(action: str):
     """Turn Ollama failures into clear HTTP errors the UI can show.
@@ -59,6 +67,9 @@ def ollama_errors(action: str):
         raise HTTPException(400, str(e))
     except (ollama_service.OllamaUnavailable, httpx.ConnectError):
         raise HTTPException(503, OLLAMA_DOWN)
+    except httpx.TimeoutException:
+        # str() of an httpx timeout is often empty, so say what happened
+        raise HTTPException(504, ollama_timeout(ollama_service.GENERATE_TIMEOUT))
     except Exception as e:
         raise HTTPException(500, f"{action} error: {e}")
 
@@ -159,8 +170,15 @@ async def delete_document(doc_id: str):
     """
     if doc_id not in documents:
         raise HTTPException(404, "Document not found")
-    doc = documents.pop(doc_id)
-    Path(doc["path"]).unlink(missing_ok=True)
+    # Delete the file first and forget the record only after that worked, so a
+    # failed delete (on Windows, a file still open elsewhere) can be retried.
+    try:
+        Path(documents[doc_id]["path"]).unlink(missing_ok=True)
+    except OSError as e:
+        raise HTTPException(
+            409, f"فایل الان قابل حذف نیست (شاید هنوز در حال خواندن است). کمی بعد دوباره امتحان کنید. ({e})"
+        )
+    del documents[doc_id]
     return {"deleted": doc_id}
 
 
@@ -248,6 +266,8 @@ async def translate_stream(req: TranslateRequest):
                 yield event(type="token", text=token)
         except (httpx.ConnectError, ollama_service.OllamaUnavailable):
             yield event(type="error", message=OLLAMA_DOWN)
+        except httpx.TimeoutException:
+            yield event(type="error", message=ollama_timeout(ollama_service.STREAM_TIMEOUT))
         except Exception as e:
             yield event(type="error", message=f"خطا در استریم ترجمه: {e}")
             return
