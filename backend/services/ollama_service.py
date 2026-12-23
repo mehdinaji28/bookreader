@@ -53,6 +53,19 @@ class OllamaUnavailable(Exception):
 GENERATE_TIMEOUT = 180.0
 STREAM_TIMEOUT = 240.0
 
+# Context window (num_ctx): the most tokens one call can hold, prompt AND
+# answer together. Without it Ollama uses its own small default and silently
+# cuts the start of a long prompt, so every call sends it.
+# Measured with qwen3:4b-instruct on a full book page (2315 characters,
+# 2026-12-23): translation prompt 984 tokens + Persian answer 1268 tokens =
+# 2252. The Persian answer takes about twice the tokens of the English text.
+# Refine is the largest call: original page + draft translation in the prompt,
+# then a whole new translation as the answer, about 3300 tokens for that page
+# and about 4500 for a 3000-character EPUB page. 4096 is too tight; 8192 leaves
+# room for longer pages. A larger window costs GPU memory (KV cache), so check
+# `ollama ps` shows 100% GPU after changing it.
+NUM_CTX = 8192
+
 MODELS_CACHE_SECONDS = 30.0
 # (time it was read, model names); None until the first read
 _models_cache: tuple[float, list[str]] | None = None
@@ -201,6 +214,7 @@ async def translate_text(
         "stream": False,
         "keep_alive": "15m",
         "options": {
+            "num_ctx": NUM_CTX,
             "temperature": 0.25 if attempt == 1 else 0.4,
             "top_p": 0.9,
         },
@@ -264,6 +278,7 @@ POLISHED TRANSLATION:"""
         "stream": False,
         "keep_alive": "15m",
         "options": {
+            "num_ctx": NUM_CTX,
             "temperature": 0.35,
             "top_p": 0.9,
         },
@@ -307,6 +322,7 @@ Instructions:
         "stream": False,
         "keep_alive": "15m",
         "options": {
+            "num_ctx": NUM_CTX,
             "temperature": 0.6,
         },
     }
@@ -338,6 +354,7 @@ async def stream_translate(
         "stream": True,
         "keep_alive": "15m",
         "options": {
+            "num_ctx": NUM_CTX,
             "temperature": 0.25,
             "top_p": 0.9,
         },
