@@ -90,18 +90,56 @@ def _paragraphs(html: bytes) -> list[str]:
 
 
 def _split(paragraphs: list[str]) -> list[str]:
-    """Group paragraphs into pages of at most MAX_PAGE_CHARS (whole paragraphs only)."""
+    """Group paragraphs into pages of at most MAX_PAGE_CHARS.
+
+    Pages break between paragraphs. A paragraph that alone is longer than a
+    page (a chapter written with <br/> lines, say) is broken first, so no page
+    is ever longer than MAX_PAGE_CHARS and its prompt always fits num_ctx.
+    """
+    pieces = [piece for paragraph in paragraphs for piece in _break_long(paragraph)]
     pages: list[str] = []
     current: list[str] = []
     size = 0
-    for paragraph in paragraphs:
-        added = len(paragraph) + (2 if current else 0)  # "\n\n" between paragraphs
+    for piece in pieces:
+        added = len(piece) + (2 if current else 0)  # "\n\n" between paragraphs
         if current and size + added > MAX_PAGE_CHARS:
             pages.append("\n\n".join(current))
             current, size = [], 0
-            added = len(paragraph)
-        current.append(paragraph)
+            added = len(piece)
+        current.append(piece)
         size += added
     if current:
         pages.append("\n\n".join(current))
     return pages
+
+
+# How a too-long text is broken, gentlest first: (split pattern, joiner).
+_BREAKS = [
+    (r"\n", "\n"),                 # its lines (<br/>)
+    (r"(?<=[.!?؟])\s+", " "),       # its sentences
+    (r"\s+", " "),                  # its words
+]
+
+
+def _break_long(text: str, limit: int = MAX_PAGE_CHARS) -> list[str]:
+    """Pieces of at most `limit` characters, cut at the gentlest place possible."""
+    if len(text) <= limit:
+        return [text]
+    for pattern, joiner in _BREAKS:
+        units = [u for u in re.split(pattern, text) if u.strip()]
+        if len(units) > 1:
+            small = [piece for unit in units for piece in _break_long(unit, limit)]
+            return _pack(small, joiner, limit)
+    # one "word" longer than a page: nothing gentler is left
+    return [text[i:i + limit] for i in range(0, len(text), limit)]
+
+
+def _pack(units: list[str], joiner: str, limit: int) -> list[str]:
+    """Join neighbouring units with `joiner` while the result fits in `limit`."""
+    packed: list[str] = []
+    for unit in units:
+        if packed and len(packed[-1]) + len(joiner) + len(unit) <= limit:
+            packed[-1] += joiner + unit
+        else:
+            packed.append(unit)
+    return packed
