@@ -167,19 +167,44 @@ async def delete_document(doc_id: str):
     """Delete an uploaded document: its file on disk and its record in memory.
 
     Only when the user asks (delete button); nothing is ever deleted automatically.
+    After a server restart (--reload) the record is gone from memory, but the
+    file can still be on disk: it is found by its id and deleted too.
     """
-    if doc_id not in documents:
+    path = _upload_path(doc_id)
+    if path is None:
         raise HTTPException(404, "Document not found")
+
     # Delete the file first and forget the record only after that worked, so a
     # failed delete (on Windows, a file still open elsewhere) can be retried.
     try:
-        Path(documents[doc_id]["path"]).unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
     except OSError as e:
         raise HTTPException(
             409, f"فایل الان قابل حذف نیست (شاید هنوز در حال خواندن است). کمی بعد دوباره امتحان کنید. ({e})"
         )
-    del documents[doc_id]
+    documents.pop(doc_id, None)
     return {"deleted": doc_id}
+
+
+def _upload_path(doc_id: str) -> Path | None:
+    """The file of this document, or None if there is none.
+
+    For an id that is not in memory, only a real UUID is looked up, and only as
+    UPLOAD_DIR/<uuid>.<pdf|docx|epub>, so no other file can ever be touched.
+    """
+    if doc_id in documents:
+        return Path(documents[doc_id]["path"])
+    try:
+        canonical = str(uuid.UUID(doc_id))
+    except ValueError:
+        return None
+    if canonical != doc_id:
+        return None
+    for ext in SUPPORTED_EXTENSIONS:
+        candidate = UPLOAD_DIR / f"{doc_id}{ext}"
+        if candidate.exists():
+            return candidate
+    return None
 
 
 # ─── 4.4  Page Content ───────────────────────────────────────

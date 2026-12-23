@@ -149,19 +149,29 @@ export default function App() {
     if (!ok) return;
     try {
       await deleteDocument(docId);
-      // only now: a delete that failed (409) leaves the translation running
-      abortControllerRef.current?.abort();
-      docIdRef.current = null;
-      setDocId(null);
-      setDocInfo(null);
-      setPageData(null);
-      setCurrentPage(1);
-      setTranslationsCache({});
-      pageTextsRef.current = {};
-      setSelectedText('');
     } catch (err) {
-      setError('خطا در حذف سند: ' + errorMessage(err));
+      // 404: the server no longer knows it (e.g. it restarted), so it is gone already
+      if (err?.response?.status !== 404) {
+        setError('خطا در حذف سند: ' + errorMessage(err));
+        return;
+      }
     }
+    closeDocument();
+  };
+
+  // Back to the empty state. Only after the delete worked, so a failed delete
+  // (409) leaves the translation running.
+  const closeDocument = () => {
+    abortControllerRef.current?.abort();
+    docIdRef.current = null;
+    setDocId(null);
+    setDocInfo(null);
+    setPageData(null);
+    setPageLoading(false); // a page that was still loading will be ignored
+    setCurrentPage(1);
+    setTranslationsCache({});
+    pageTextsRef.current = {};
+    setSelectedText('');
   };
 
   const handlePageChange = (page) => {

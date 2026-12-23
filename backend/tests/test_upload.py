@@ -93,3 +93,29 @@ def test_delete_failure_keeps_document(client, tmp_upload_dir, monkeypatch):
 
     assert retried.status_code == 200
     assert list(tmp_upload_dir.iterdir()) == []
+
+
+def test_delete_after_restart_removes_file(client, tmp_upload_dir, monkeypatch):
+    doc_id = _upload(client).json()["document_id"]
+    monkeypatch.setattr(main, "documents", {})  # the server restarted: memory is empty
+
+    response = client.delete(f"/api/document/{doc_id}")
+
+    assert response.status_code == 200
+    assert list(tmp_upload_dir.iterdir()) == []
+
+
+def test_delete_after_restart_unknown_id_404(client):
+    response = client.delete("/api/document/3f2b8c1e-0000-4000-8000-000000000000")
+
+    assert response.status_code == 404
+
+
+def test_delete_rejects_non_uuid_id(client, tmp_upload_dir):
+    keep = tmp_upload_dir / "notes.pdf"
+    keep.write_bytes(b"%PDF")
+
+    for bad in ["notes", "..%2Fmain", "*"]:
+        assert client.delete(f"/api/document/{bad}").status_code == 404
+
+    assert keep.exists()
