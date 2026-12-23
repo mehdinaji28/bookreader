@@ -95,12 +95,14 @@ function ErrorCard({ error, hadText, onRetry, onDismiss }) {
 /**
  * The translation of the current page and everything done to it.
  *
- * entry: { text, kind: 'raw' | 'refined' | 'edited', prev: {text, kind} | null } or undefined
+ * entry: the current version including its model and optional previous version
  * busy:  'translate' | 'refine' | null (only when the running job is this page's)
  * layout: 'pane' (side by side) or 'column' (interleaved / translation only)
  */
 export default function TranslationPane({
   entry,
+  draft,
+  setDraft,
   busy,
   error,
   sourceText = '',
@@ -121,13 +123,12 @@ export default function TranslationPane({
   onNext,
   onTextSelect,
 }) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState('');
+  const editing = draft !== undefined;
   const [copied, setCopied] = useState(false);
 
   const text = entry?.text || '';
   const rtl = ['fa', 'ar'].includes(targetLang);
-  const waiting = busy === 'translate' && !text;
+  const waiting = (busy === 'translate' || prefetch.here) && !text;
   const percent = sourceText ? Math.min(99, Math.round((text.length / sourceText.length) * 100)) : 0;
 
   const copy = () => {
@@ -138,12 +139,11 @@ export default function TranslationPane({
 
   const startEdit = () => {
     setDraft(text);
-    setEditing(true);
   };
 
   const saveEdit = () => {
     if (draft.trim() && draft !== text) onSaveEdit(draft);
-    setEditing(false);
+    setDraft(undefined);
   };
 
   const onMouseUp = () => {
@@ -164,11 +164,16 @@ export default function TranslationPane({
       <div className="flex flex-wrap items-center justify-between gap-1.5 py-1.5 pr-5 pl-2.5 border-b border-line-soft min-h-[49px]">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="m-0 text-[13.5px] font-semibold">ترجمه</h2>
+          {text && entry?.models?.length > 0 && (
+            <span className="text-xs text-muted max-w-full wrap-anywhere">
+              مدل ترجمه <bdi dir="ltr">{entry.models.join(' + ')}</bdi>
+            </span>
+          )}
           {busy === 'translate' && (
             <Chip pulse>در حال ترجمه{text ? ` · حدود ${fa(percent)}٪` : ''}</Chip>
           )}
           {busy === 'refine' && <Chip pulse>در حال روان‌سازی…</Chip>}
-          {!busy && entry?.stopped && <Chip tone="honey">متوقف شد</Chip>}
+          {!busy && entry?.stopped && <Chip tone="quiet">متوقف شد</Chip>}
           {!busy && entry?.kind === 'refined' && (
             <Chip>
               <FiCheck size={12} aria-hidden="true" />
@@ -206,7 +211,7 @@ export default function TranslationPane({
       {/* body */}
       <div className="flex-1 overflow-auto px-pane-x py-pane-y" onMouseUp={editing ? undefined : onMouseUp}>
         <div className="mx-auto flex flex-col h-full" style={{ maxWidth: column ? 'min(720px, var(--read-width))' : 'var(--read-width)' }}>
-          {error && !busy && (
+          {error && !busy && !editing && (
             <ErrorCard
               key={error.message}
               error={error}
@@ -240,7 +245,7 @@ export default function TranslationPane({
                   className="h-10 px-4 rounded-[10px] bg-accent text-on-accent text-[13px] font-semibold">
                   ذخیرهٔ ویرایش
                 </button>
-                <button type="button" onClick={() => setEditing(false)}
+                <button type="button" onClick={() => setDraft(undefined)}
                   className="h-10 px-4 rounded-[10px] border border-field bg-surface text-ink text-[13px]">
                   انصراف
                 </button>
@@ -248,7 +253,9 @@ export default function TranslationPane({
             </div>
           ) : waiting ? (
             <div className="flex flex-col gap-3 pt-1" aria-live="polite">
-              <p className="m-0 text-[13px] text-muted">در حال خواندن صفحه و آماده شدن مدل…</p>
+              <p role="status" className="m-0 text-[13px] text-muted">
+                {prefetch.here ? 'در حال پیش‌ترجمهٔ این صفحه…' : 'در حال خواندن صفحه و آماده شدن مدل…'}
+              </p>
               {['88%', '100%', '72%'].map((w, i) => (
                 <span key={i} className="block h-3 rounded-md bg-sunken animate-pulse-soft" style={{ width: w }} />
               ))}
@@ -273,23 +280,28 @@ export default function TranslationPane({
         </div>
       </div>
 
-      {canGoNext && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2 text-xs text-ink-2 border-t border-line-soft">
-          <button type="button" role="switch" aria-checked={prefetch.enabled}
-            onClick={prefetch.toggle} className="flex items-center gap-2 min-h-8 rounded-md">
-            <span className={`flex items-center w-8 h-5 p-[3px] rounded-full ${prefetch.enabled ? 'bg-accent justify-end' : 'bg-muted'}`}>
-              <span className="size-3.5 rounded-full bg-surface" />
-            </span>
-            پیش‌ترجمهٔ صفحهٔ بعد
-          </button>
-          <span role="status">{prefetch.status}</span>
-        </div>
-      )}
-      {/* footer: one clear next step */}
-      <div className="flex items-center justify-between gap-3 py-2.5 pr-5 pl-3 border-t border-line-soft">
+      <div className="flex flex-wrap items-center justify-between gap-3 py-2.5 pr-3 pl-5 border-t border-line-soft">
+        {canGoNext && (
+          <div className="flex flex-wrap items-center gap-x-[18px] gap-y-1.5 text-[12.5px] text-ink-2">
+            {prefetch.status && (
+              <span role="status" className="flex items-center gap-2">
+                {prefetch.ready && <span className="size-2 rounded-full bg-accent" />}
+                {prefetch.status}
+              </span>
+            )}
+            <button type="button" role="switch" aria-checked={prefetch.enabled}
+              title="وقتی می‌خوانید، صفحهٔ بعد در پس‌زمینه ترجمه می‌شود"
+              onClick={prefetch.toggle} className="flex items-center gap-2 h-9 px-1.5 rounded-lg hover:bg-sunken">
+              <span aria-hidden="true" className={`flex items-center w-[34px] h-5 p-[3px] rounded-full ${prefetch.enabled ? 'bg-accent justify-end' : 'bg-muted'}`}>
+                <span className="size-3.5 rounded-full bg-surface" />
+              </span>
+              پیش‌ترجمهٔ صفحهٔ بعد
+            </button>
+          </div>
+        )}
         {busy ? (
           <>
-            <span className="flex-1 flex flex-col gap-1.5">
+            <span className="flex-1 min-w-36 flex flex-col gap-1.5">
               {busy === 'translate' && (
                 <span className="block h-1 rounded-full bg-sunken overflow-hidden">
                   <span className="block h-full bg-accent rounded-full" style={{ width: `${percent}%` }} />
@@ -314,10 +326,9 @@ export default function TranslationPane({
           </>
         ) : text ? (
           <>
-            <span />
             {canGoNext ? (
               <button type="button" onClick={onNext} title="صفحهٔ بعد"
-                className="flex items-center gap-2 h-11 px-[18px] rounded-xl bg-accent text-on-accent text-sm font-semibold">
+                className="ms-auto flex items-center gap-2 h-11 px-[18px] rounded-xl bg-accent text-on-accent text-sm font-semibold">
                 صفحهٔ بعد
                 <FiChevronLeft size={16} aria-hidden="true" />
               </button>
@@ -327,10 +338,9 @@ export default function TranslationPane({
           </>
         ) : (
           <>
-            <span />
             <button type="button" onClick={onTranslate} disabled={pageLoading || !sourceText}
-              className="h-11 px-[18px] rounded-xl bg-accent text-on-accent text-sm font-semibold disabled:opacity-50">
-              ترجمهٔ این صفحه
+              className="ms-auto h-11 px-[18px] rounded-xl bg-accent text-on-accent text-sm font-semibold disabled:opacity-50">
+              {prefetch.here ? 'ترجمه از اول' : 'ترجمهٔ این صفحه'}
             </button>
           </>
         )}

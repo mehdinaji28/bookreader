@@ -30,6 +30,12 @@ import {
   isOllamaDown,
 } from './services/api';
 
+// A partial translation is never the replacement for the last complete version.
+function savedVersion(entry) {
+  if (!entry || entry.stopped) return entry?.prev ?? null;
+  return { text: entry.text, kind: entry.kind, models: entry.models };
+}
+
 const READING_MODES = [
   ['side', 'کنار هم'],
   ['inter', 'یک‌درمیان'],
@@ -84,7 +90,8 @@ export default function App() {
   const pageTextsRef = useRef({});
 
   // ─── Translations, per "<page>_<lang>" ───────────────────
-  // { text, kind: 'raw' | 'refined' | 'edited', prev: { text, kind } | null }
+  // History is one level deep. Drafts are session-only, like the translations.
+  const [drafts, setDrafts] = useState({});
   const [translations, setTranslations] = useState({});
   // Errors shown inside the translation pane: { message, down, action }
   const [pageErrors, setPageErrors] = useState({});
@@ -94,6 +101,7 @@ export default function App() {
 
   const [preTranslate, setPreTranslate] = useStoredState('preTranslate', false);
   const background = useRef(null);
+  const [prefetching, setPrefetching] = useState(null);
   const cacheKey = `${currentPage}_${targetLang}`;
   const busyHere = busy?.key === cacheKey ? busy.action : null;
   const activeEntry = translations[cacheKey];
@@ -107,7 +115,7 @@ export default function App() {
     media.addEventListener('change', onChange);
     return () => media.removeEventListener('change', onChange);
   }, []);
-  const [chatOpen, setChatOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useStoredState('chatOpen', false);
   const [shortcuts, setShortcuts] = useState(false);
   const [lookup, setLookup] = useState(null);
   const lookupRequest = useRef(null);
@@ -204,6 +212,7 @@ export default function App() {
       setPageLoading(true);
       setPageData(null);
       setCurrentPage(1);
+      setDrafts({});
       setTranslations({}); // the cache belongs to one document
       setPageErrors({});
       pageTextsRef.current = {};
@@ -244,6 +253,7 @@ export default function App() {
     setPageData(null);
     setPageLoading(false); // a page that was still loading will be ignored
     setCurrentPage(1);
+    setDrafts({});
     setTranslations({});
     setPageErrors({});
     pageTextsRef.current = {};
@@ -278,42 +288,27 @@ export default function App() {
       return next;
     });
 
-  // End of the previous page and start of the next one, for split sentences
-  const getBoundaryContext = async (signal) => {
-    const dId = docId;
-    let prevContext = '';
-    let nextContext = '';
-
-    if (currentPage > 1) {
-      let prevText = pageTextsRef.current[currentPage - 1];
-      if (!prevText && docId) {
-        try {
-          const prevData = await getPageContent(docId, currentPage - 1, true, signal);
-          prevText = prevData?.text || '';
-          if (docIdRef.current === dId) pageTextsRef.current[currentPage - 1] = prevText;
-        } catch {}
-      }
-      if (prevText) {
-        prevContext = prevText.slice(-350);
-      }
+  const totalPages = docInfo?.total_pages || 0;
+  const readPageText = useCallback(async (page, signal) => {
+    if (page < 1 || page > totalPages) return '';
+    const cached = pageTextsRef.current[page];
+    if (cached !== undefined) return cached;
+    try {
+      const data = await getPageContent(docId, page, true, signal);
+      if (typeof data?.text !== 'string') throw new Error('متن صفحه دریافت نشد.');
+      if (!signal.aborted && docIdRef.current === docId) pageTextsRef.current[page] = data.text;
+      return data.text;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      throw new Error(`خواندن صفحهٔ ${fa(page)} انجام نشد. ${errorMessage(err)}`, { cause: err });
     }
+  }, [docId, totalPages]);
 
-    if (docInfo && currentPage < docInfo.total_pages) {
-      let nextText = pageTextsRef.current[currentPage + 1];
-      if (!nextText && docId) {
-        try {
-          const nextData = await getPageContent(docId, currentPage + 1, true, signal);
-          nextText = nextData?.text || '';
-          if (docIdRef.current === dId) pageTextsRef.current[currentPage + 1] = nextText;
-        } catch {}
-      }
-      if (nextText) {
-        nextContext = nextText.slice(0, 350);
-      }
-    }
-
-    return { prevContext, nextContext };
-  };
+  const getBoundaryContext = useCallback(async (page, signal) => {
+    const prev = await readPageText(page - 1, signal);
+    const next = await readPageText(page + 1, signal);
+    return { prevContext: prev.slice(-350), nextContext: next.slice(0, 350) };
+  }, [readPageText]);
 
   // Live stream of the page's translation
   const handleTranslate = async (resume = false) => {
@@ -331,7 +326,15 @@ export default function App() {
     const partial = resume === true ? before?.text : undefined;
     let text = partial || '';
     let preparing = true;
-    const raw = () => ({ text, kind: 'raw', prev: null });
+    const previous = savedVersion(before);
+    // A continuation can use a different model. Credit it only once it
+    // contributes text, so cancelling while it loads keeps the original label.
+    const priorModels = partial ? before.models : [];
+    const contributors = [...new Set([...priorModels, selectedModel])].filter(Boolean);
+    const raw = () => ({
+      text, kind: 'raw', prev: previous,
+      models: text === partial ? priorModels : contributors,
+    });
     controller.signal.addEventListener('abort', () => {
       setEntry(key, text.trim() ? { ...raw(), stopped: true } : before);
     }, { once: true });
@@ -340,7 +343,7 @@ export default function App() {
     setEntry(key, raw());
 
     try {
-      const { prevContext, nextContext } = await getBoundaryContext(controller.signal);
+      const { prevContext, nextContext } = await getBoundaryContext(currentPage, controller.signal);
       if (controller.signal.aborted) return; // Stop was pressed meanwhile
 
       const result = await streamTranslateText({
@@ -419,7 +422,8 @@ export default function App() {
       setEntry(key, {
         text: result.translated_text,
         kind: 'refined',
-        prev: { text: current.text, kind: current.kind },
+        models: [selectedModel],
+        prev: savedVersion(current),
       });
     } catch (err) {
       if (!controller.signal.aborted && !isAbort(err)) {
@@ -436,15 +440,29 @@ export default function App() {
   // Back to the version before the last refine or manual edit
   const handleUndo = () => {
     const current = translations[cacheKey];
-    if (current?.prev) setEntry(cacheKey, { ...current.prev, prev: null });
+    if (current?.prev) {
+      setEntry(cacheKey, { ...current.prev, prev: null });
+      setPageError(cacheKey, null);
+    }
+  };
+
+  const updateDraft = (value) => {
+    setDrafts((existing) => {
+      const next = { ...existing };
+      if (value === undefined) delete next[cacheKey];
+      else next[cacheKey] = value;
+      return next;
+    });
   };
 
   const handleSaveEdit = (text) => {
+    setPageError(cacheKey, null);
     const current = translations[cacheKey];
     setEntry(cacheKey, {
       text,
       kind: 'edited',
-      prev: current ? { text: current.text, kind: current.kind } : null,
+      models: current.models,
+      prev: savedVersion(current),
     });
   };
 
@@ -468,7 +486,6 @@ export default function App() {
   const resetConversation = () => {
     closeLookup();
     chatRequest.current?.abort();
-    setChatOpen(false);
     setChatLoading(false);
     setSelectedText('');
     setShortcuts(false);
@@ -537,55 +554,70 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  // ─── Layout ──────────────────────────────────────────────
-
-  const totalPages = docInfo?.total_pages || 0;
-
+  // The job belongs to its destination, not the page that scheduled it.
+  // Visiting the destination keeps the effect's page and request unchanged.
   const nextKey = `${currentPage + 1}_${targetLang}`;
   const nextReady = translations[nextKey]?.text && !translations[nextKey].stopped && busy?.key !== nextKey;
-  const shouldQueue = Boolean(preTranslate && currentPage < totalPages &&
-    activeEntry?.text && !activeEntry.stopped && !translations[nextKey] && !pageErrors[nextKey]);
-
+  const shouldQueue = Boolean(preTranslate && currentPage < totalPages && pageData?.text &&
+    activeEntry?.text && !activeEntry.stopped && busyHere !== 'translate' &&
+    !translations[nextKey] && !pageErrors[nextKey]);
   const lookingUp = Boolean(lookup && !lookup.answer && !lookup.error);
-  // A background job never publishes partial text. Foreground actions abort
-  // it immediately, then the effect can retry when the model is idle.
+  const modelOccupied = busy || chatLoading || lookingUp;
+  const visitingJob = prefetching === cacheKey && !activeEntry && !pageErrors[cacheKey];
+  const jobPage = !preTranslate || modelOccupied ? null
+    : visitingJob ? currentPage : shouldQueue ? currentPage + 1 : null;
+
   useEffect(() => {
-    if (!shouldQueue || busy || chatLoading || lookingUp || !pageData?.text) return;
+    if (!jobPage) return;
     const controller = new AbortController();
     background.current = controller;
     const { signal } = controller;
-    const page = currentPage + 1;
-    const readText = async (n) => {
-      if (n > totalPages) return '';
-      return pageTextsRef.current[n] || (await getPageContent(docId, n, true, signal)).text;
-    };
+    const key = `${jobPage}_${targetLang}`;
     async function run() {
       try {
-        const text = await readText(page);
+        const text = await readPageText(jobPage, signal);
         if (signal.aborted) return;
-        if (!text?.trim()) throw new Error('متنی برای ترجمه در این صفحه نیست.');
-        const next = await readText(page + 1);
+        if (!text.trim()) throw new Error('متنی برای ترجمه در این صفحه نیست.');
+        const context = await getBoundaryContext(jobPage, signal);
         if (signal.aborted) return;
+        setPrefetching(key);
         const translated = await streamTranslateText({
-          text, targetLang, model: selectedModel, signal,
-          prevContext: pageData.text.slice(-350), nextContext: next?.slice(0, 350),
+          text, targetLang, model: selectedModel, signal, ...context,
         });
         if (!translated.trim()) throw new Error('مدل ترجمه‌ای برنگرداند.');
-        if (!signal.aborted) setEntry(nextKey, { text: translated, kind: 'raw', prev: null });
+        if (!signal.aborted) {
+          setEntry(key, { text: translated, models: [selectedModel], kind: 'raw', prev: null });
+        }
       } catch (err) {
-        if (!signal.aborted) setPageError(nextKey, {
+        if (!signal.aborted) setPageError(key, {
           message: errorMessage(err), down: isOllamaDown(err), action: 'translate',
         });
+      } finally {
+        if (background.current === controller) {
+          background.current = null;
+          setPrefetching(null);
+        }
       }
     }
     run();
     return () => controller.abort();
-  }, [shouldQueue, busy, chatLoading, lookingUp, currentPage, docId, nextKey, pageData, selectedModel, targetLang, totalPages]);
+  }, [jobPage, targetLang, selectedModel, readPageText, getBoundaryContext]);
 
+  let prefetchStatus = '';
+  if (preTranslate && nextReady) prefetchStatus = `صفحهٔ ${fa(currentPage + 1)} آماده است`;
+  else if (shouldQueue) {
+    if (modelOccupied) prefetchStatus = 'در صف · منتظر کارت گرافیک';
+    else if (prefetching === nextKey) prefetchStatus = `در حال پیش‌ترجمهٔ صفحهٔ ${fa(currentPage + 1)}…`;
+    else prefetchStatus = 'در حال خواندن صفحهٔ بعد…';
+  }
+
+  // ─── Layout ──────────────────────────────────────────────
   const translationPane = (layout) => (
     <TranslationPane
-      key={cacheKey} // a page's edit box does not follow the user to another page
+      key={cacheKey}
       entry={activeEntry}
+      draft={drafts[cacheKey]}
+      setDraft={updateDraft}
       busy={busyHere}
       error={pageErrors[cacheKey]}
       sourceText={pageData?.text || ''}
@@ -599,8 +631,9 @@ export default function App() {
       prefetch={{
         enabled: preTranslate,
         toggle: () => setPreTranslate((value) => !value),
-        status: !preTranslate ? '' : nextReady ? `صفحهٔ ${fa(currentPage + 1)} آماده است`
-          : shouldQueue ? 'در صف · منتظر کارت گرافیک' : '',
+        status: prefetchStatus,
+        ready: Boolean(nextReady),
+        here: visitingJob && jobPage === currentPage,
       }}
       onRefine={handleRefine}
       onStop={handleStopTranslation}
@@ -629,7 +662,7 @@ export default function App() {
       className="h-dvh flex flex-col bg-page text-ink font-sans select-none"
       style={textSettingsStyle(textSettings)}
     >
-      <div inert={narrow && chatOpen}>
+      <div inert={Boolean(docId && narrow && chatOpen)}>
         <AppHeader
           docInfo={docInfo}
           currentPage={currentPage}
