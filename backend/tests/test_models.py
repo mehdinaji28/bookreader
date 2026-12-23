@@ -127,3 +127,24 @@ def test_request_without_model_uses_default(client, mock_ollama, monkeypatch):
 
     assert response.status_code == 200
     assert [b["model"] for b in _generate_bodies(seen)] == ["qwen3:4b-instruct"]
+
+
+def test_newly_pulled_model_found_without_waiting(client, mock_ollama):
+    tags_answers = [["llama3:latest"], ["llama3:latest", "qwen3:4b-instruct"]]
+    calls = {"tags": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            models = tags_answers[min(calls["tags"], 1)]
+            calls["tags"] += 1
+            return httpx.Response(200, json={"models": [{"name": m} for m in models]})
+        return _ollama()(request)
+
+    mock_ollama(handler)
+    client.get("/api/models")  # the list is cached now, without the new model
+    # ... the user runs `ollama pull qwen3:4b-instruct` and tries again
+
+    response = client.post("/api/translate", json={"text": "Hello", "model": "qwen3:4b-instruct"})
+
+    assert response.status_code == 200
+    assert calls["tags"] == 2

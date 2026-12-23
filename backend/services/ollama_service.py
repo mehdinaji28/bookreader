@@ -71,7 +71,7 @@ MODELS_CACHE_SECONDS = 30.0
 _models_cache: tuple[float, list[str]] | None = None
 
 
-async def list_models() -> list[str]:
+async def list_models(fresh: bool = False) -> list[str]:
     """Installed models in Ollama, cached for MODELS_CACHE_SECONDS.
 
     Raises OllamaUnavailable when Ollama cannot be reached, instead of
@@ -79,7 +79,7 @@ async def list_models() -> list[str]:
     """
     global _models_cache
     now = time.monotonic()
-    if _models_cache and now - _models_cache[0] < MODELS_CACHE_SECONDS:
+    if not fresh and _models_cache and now - _models_cache[0] < MODELS_CACHE_SECONDS:
         return _models_cache[1]
 
     try:
@@ -102,12 +102,21 @@ async def _resolve_model(model: str | None) -> str:
     different model never translates in its place without the user knowing.
     """
     model = model or config.default_model()
-    models = await list_models()
+    found = _match_model(model, await list_models())
+    if found is None:
+        # not in the cached list: maybe it was pulled a moment ago, so ask again
+        found = _match_model(model, await list_models(fresh=True))
+    if found is None:
+        raise ModelNotFound(model)
+    return found
+
+
+def _match_model(model: str, models: list[str]) -> str | None:
     if model in models:
         return model
     if ":" not in model and f"{model}:latest" in models:
         return f"{model}:latest"
-    raise ModelNotFound(model)
+    return None
 
 
 async def _supports_thinking(model: str) -> bool:
