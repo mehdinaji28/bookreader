@@ -97,7 +97,7 @@ export default function ModelMenu({ models, defaultModel, selectedModel, status,
       </button>
 
       {open && (
-        <div className="absolute top-full mt-2 left-0 z-30 w-80 bg-surface border border-line-strong rounded-[14px] shadow-pop p-1.5">
+        <div className="absolute top-full mt-2 left-0 z-30 w-80 max-sm:fixed max-sm:inset-x-3 max-sm:top-1/2 max-sm:-translate-y-1/2 max-sm:w-auto max-h-[85dvh] overflow-auto bg-surface border border-line-strong rounded-[14px] shadow-pop p-1.5">
           {models.length > 0 ? (
             <ul
               id={listId}

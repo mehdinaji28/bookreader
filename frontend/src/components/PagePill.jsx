@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { FiChevronLeft, FiChevronRight } from 'react-icons/fi';
 import { fa, parseNumber } from '../lib/ui';
 
@@ -6,10 +6,6 @@ import { fa, parseNumber } from '../lib/ui';
 // Right to left: "previous" sits on the right (→), "next" on the left (←).
 export default function PagePill({ currentPage, totalPages, onPageChange, disabled }) {
   const [input, setInput] = useState(fa(currentPage));
-
-  useEffect(() => {
-    setInput(fa(currentPage));
-  }, [currentPage]);
 
   const submit = (e) => {
     e?.preventDefault();

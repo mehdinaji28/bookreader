@@ -110,6 +110,8 @@ export default function TranslationPane({
   canGoNext,
   pageLoading,
   onTranslate,
+  onContinue,
+  prefetch,
   onRefine,
   onStop,
   onUndo,
@@ -166,6 +168,7 @@ export default function TranslationPane({
             <Chip pulse>در حال ترجمه{text ? ` · حدود ${fa(percent)}٪` : ''}</Chip>
           )}
           {busy === 'refine' && <Chip pulse>در حال روان‌سازی…</Chip>}
+          {!busy && entry?.stopped && <Chip tone="honey">متوقف شد</Chip>}
           {!busy && entry?.kind === 'refined' && (
             <Chip>
               <FiCheck size={12} aria-hidden="true" />
@@ -180,7 +183,7 @@ export default function TranslationPane({
             </button>
           )}
         </div>
-        {text && !busy && !editing && (
+        {text && !entry?.stopped && !busy && !editing && (
           <div className="flex gap-0.5">
             <button type="button" onClick={startEdit} aria-label="ویرایش ترجمه" title="ویرایش دستی" className={iconButton}>
               <FiEdit3 size={15} aria-hidden="true" />
@@ -202,7 +205,7 @@ export default function TranslationPane({
 
       {/* body */}
       <div className="flex-1 overflow-auto px-pane-x py-pane-y" onMouseUp={editing ? undefined : onMouseUp}>
-        <div className="mx-auto flex flex-col h-full" style={{ maxWidth: 'var(--read-width)' }}>
+        <div className="mx-auto flex flex-col h-full" style={{ maxWidth: column ? 'min(720px, var(--read-width))' : 'var(--read-width)' }}>
           {error && !busy && (
             <ErrorCard
               key={error.message}
@@ -253,7 +256,7 @@ export default function TranslationPane({
           ) : text ? (
             <div dir={rtl ? 'rtl' : 'ltr'}
               className={`reading-fa select-text cursor-text ${busy === 'refine' ? 'opacity-60' : ''}`}>
-              <ReactMarkdown>{text}</ReactMarkdown>
+              <ReactMarkdown disallowedElements={['img']}>{text}</ReactMarkdown>
               {busy === 'translate' && (
                 <span aria-hidden="true"
                   className="inline-block w-0.5 h-[1.1em] align-middle bg-accent rounded-sm animate-pulse-soft" />
@@ -270,6 +273,18 @@ export default function TranslationPane({
         </div>
       </div>
 
+      {canGoNext && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2 text-xs text-ink-2 border-t border-line-soft">
+          <button type="button" role="switch" aria-checked={prefetch.enabled}
+            onClick={prefetch.toggle} className="flex items-center gap-2 min-h-8 rounded-md">
+            <span className={`flex items-center w-8 h-5 p-[3px] rounded-full ${prefetch.enabled ? 'bg-accent justify-end' : 'bg-muted'}`}>
+              <span className="size-3.5 rounded-full bg-surface" />
+            </span>
+            پیش‌ترجمهٔ صفحهٔ بعد
+          </button>
+          <span role="status">{prefetch.status}</span>
+        </div>
+      )}
       {/* footer: one clear next step */}
       <div className="flex items-center justify-between gap-3 py-2.5 pr-5 pl-3 border-t border-line-soft">
         {busy ? (
@@ -289,6 +304,13 @@ export default function TranslationPane({
               <FiSquare size={12} className="fill-current" aria-hidden="true" />
               توقف
             </button>
+          </>
+        ) : entry?.stopped ? (
+          <>
+            <button type="button" onClick={onTranslate} disabled={!sourceText}
+              className="h-11 px-4 rounded-xl border border-field text-sm">از اول</button>
+            <button type="button" onClick={onContinue} disabled={!sourceText}
+              className="h-11 px-4 rounded-xl bg-accent text-on-accent text-sm font-semibold">ادامهٔ ترجمه</button>
           </>
         ) : text ? (
           <>

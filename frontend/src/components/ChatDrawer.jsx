@@ -3,16 +3,20 @@ import ReactMarkdown from 'react-markdown';
 import { FiSend, FiTrash2, FiX } from 'react-icons/fi';
 import { fa } from '../lib/ui';
 
-// Chat about the page or the selected text. Task 15 of docs/ideas/redesign turns
-// this column into a closable drawer; until then it only takes the new look.
-export default function ChatBox({ selectedText, onClearSelectedText, onChat, loading }) {
+export default function ChatDrawer({ open, onClose, selectedText, onClearSelectedText, onChat, loading }) {
   const [question, setQuestion] = useState('');
   const [messages, setMessages] = useState([]);
+  const inputRef = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    inputRef.current?.focus();
+    return () => document.getElementById('open-chat')?.focus();
+  }, [open]);
   const messagesEndRef = useRef(null);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, loading]);
+    if (open) messagesEndRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [messages, loading, open]);
 
   const handleSend = async () => {
     if (!question.trim() || loading) return;
@@ -41,10 +45,16 @@ export default function ChatBox({ selectedText, onClearSelectedText, onChat, loa
     }
   };
 
+  if (!open) return null;
+
   return (
-    <aside aria-label="گفتگو با متن" className="w-[336px] shrink-0 flex flex-col bg-bar border-r border-line max-[1000px]:hidden">
+    <aside aria-label="گفتگو با متن" className="w-[360px] shrink-0 flex flex-col bg-bar border-r border-line max-[1000px]:fixed max-[1000px]:inset-0 max-[1000px]:z-40 max-[1000px]:w-full">
       <div className="flex items-center justify-between py-2.5 pr-4 pl-2.5 border-b border-line min-h-[52px]">
         <h2 className="m-0 text-sm font-semibold">گفتگو با متن</h2>
+        <button type="button" aria-label="بستن گفتگو" onClick={onClose}
+          className="ms-auto flex size-9 items-center justify-center rounded-lg hover:bg-sunken">
+          <FiX aria-hidden="true" />
+        </button>
         {messages.length > 0 && (
           <button
             type="button"
@@ -92,12 +102,12 @@ export default function ChatBox({ selectedText, onClearSelectedText, onChat, loa
               msg.role === 'user'
                 ? 'self-start max-w-[88%] px-3.5 py-2.5 rounded-[14px] rounded-bl-[4px] bg-ink text-page text-[13.5px] leading-[1.8]'
                 : msg.error
-                  ? 'self-end max-w-[92%] px-3.5 py-3 rounded-[14px] rounded-br-[4px] bg-danger-soft border border-danger-line text-danger-ink text-[13.5px] leading-[1.9]'
-                  : 'self-end max-w-[92%] px-3.5 py-3 rounded-[14px] rounded-br-[4px] bg-surface border border-line text-ink-body text-[13.5px] leading-[1.9]'
+                  ? 'self-end max-w-[92%] wrap-anywhere px-3.5 py-3 rounded-[14px] rounded-br-[4px] bg-danger-soft border border-danger-line text-danger-ink text-[13.5px] leading-[1.9]'
+                  : 'self-end max-w-[92%] wrap-anywhere px-3.5 py-3 rounded-[14px] rounded-br-[4px] bg-surface border border-line text-ink-body text-[13.5px] leading-[1.9]'
             }
             role={msg.error ? 'alert' : undefined}
           >
-            {msg.role === 'user' || msg.error ? msg.content : <ReactMarkdown>{msg.content}</ReactMarkdown>}
+            {msg.role === 'user' || msg.error ? msg.content : <ReactMarkdown disallowedElements={['img']}>{msg.content}</ReactMarkdown>}
           </div>
         ))}
 
@@ -114,6 +124,7 @@ export default function ChatBox({ selectedText, onClearSelectedText, onChat, loa
         <div className="flex items-end gap-2 p-1.5 rounded-[14px] bg-surface border border-field">
           <label htmlFor="chat-question" className="sr-only">پرسش</label>
           <textarea
+            ref={inputRef}
             id="chat-question"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
@@ -122,7 +133,7 @@ export default function ChatBox({ selectedText, onClearSelectedText, onChat, loa
             disabled={loading}
             rows={2}
             dir="auto"
-            className="flex-1 resize-none bg-transparent border-0 px-2 py-1.5 text-[13.5px] leading-[1.8] text-ink placeholder:text-muted focus-visible:outline-none disabled:opacity-50"
+            className="flex-1 resize-none bg-transparent border-0 px-2 py-1.5 text-[13.5px] leading-[1.8] text-ink placeholder:text-muted min-w-0 disabled:opacity-50"
           />
           <button
             type="button"

@@ -1,20 +1,7 @@
 import { useRef, useState } from 'react';
 import { FiLoader, FiLock, FiUpload } from 'react-icons/fi';
 
-const ACCEPTED = ['.pdf', '.docx', '.epub'];
-const MAX_MB = 100; // the backend's MAX_UPLOAD_BYTES
-
-// What a file is wrong with, or '' when it can be opened.
-export function fileProblem(file) {
-  const name = file.name.toLowerCase();
-  if (!ACCEPTED.some((ext) => name.endsWith(ext))) {
-    return `«${file.name}» باز نمی‌شود: فقط فایل PDF، DOCX یا EPUB.`;
-  }
-  if (file.size > MAX_MB * 1024 * 1024) {
-    return `«${file.name}» بزرگ‌تر از ${MAX_MB.toLocaleString('fa-IR')} مگابایت است.`;
-  }
-  return '';
-}
+import { ACCEPTED, MAX_MB } from '../lib/fileProblem';
 
 // The start screen when no document is open: a drop zone and three cards.
 // "Continue reading" (recent books) comes with the `library` idea.

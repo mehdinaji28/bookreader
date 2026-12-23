@@ -59,8 +59,9 @@ export async function deleteDocument(docId) {
   return data;
 }
 
-export async function getPageContent(docId, pageNum, textOnly = false) {
+export async function getPageContent(docId, pageNum, textOnly = false, signal) {
   const { data } = await API.get(`/document/${docId}/page/${pageNum}`, {
+    signal,
     params: textOnly ? { text_only: true } : undefined,
   });
   return data;
@@ -85,6 +86,7 @@ export async function streamTranslateText({
   model,
   prevContext = '',
   nextContext = '',
+  partial,
   onChunk,
   signal,
 }) {
@@ -121,6 +123,7 @@ export async function streamTranslateText({
         model,
         prev_context: prevContext,
         next_context: nextContext,
+        partial,
       }),
       signal: controller.signal,
     });
@@ -203,7 +206,10 @@ export async function refineTranslation(originalText, currentTranslation, target
 
 // ─── Chat ────────────────────────────────────────────────────
 
-export async function chatWithAI(selectedText, question, context = '', model) {
+export const QUICK_LOOK_QUESTION =
+  'فقط با توجه به متن همین صفحه، منظور از عبارت انتخاب‌شده را در یک یا دو جملهٔ کوتاه فارسی توضیح بده. نقش آن را در همین جمله روشن کن. اگر متن کافی نیست، صریح بگو. مقدمه و فهرست ننویس.';
+
+export async function chatWithAI(selectedText, question, context = '', model, signal) {
   const { data } = await API.post(
     '/chat',
     {
@@ -212,7 +218,7 @@ export async function chatWithAI(selectedText, question, context = '', model) {
       context,
       model,
     },
-    { timeout: TIMEOUTS.generate },
+    { timeout: TIMEOUTS.generate, signal },
   );
   return data;
 }

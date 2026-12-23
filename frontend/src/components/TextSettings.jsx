@@ -1,30 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fa, useDismiss } from '../lib/ui';
 
-export const FONTS = [
-  { family: 'Vazirmatn', label: 'وزیرمتن' },
-  { family: 'Parastoo', label: 'پرستو' },
-  { family: 'Estedad', label: 'استعداد' },
-  { family: 'Noto Naskh Arabic', label: 'نسخ' },
-];
-
-export const WIDTHS = [
-  { px: 560, label: 'باریک' },
-  { px: 720, label: 'متوسط' },
-  { px: 880, label: 'پهن' },
-];
-
-export const DEFAULT_TEXT_SETTINGS = { font: 'Vazirmatn', size: 17, leading: 1.95, width: 1 };
-
-// The CSS variables the reading text uses (see .reading-fa / .reading-src in index.css).
-export function textSettingsStyle(s) {
-  return {
-    '--read-fa-font': `'${s.font}'`,
-    '--read-size': `${s.size}px`,
-    '--read-leading': s.leading,
-    '--read-width': `${WIDTHS[s.width]?.px ?? 720}px`,
-  };
-}
+import { FONTS, WIDTHS, DEFAULT_TEXT_SETTINGS } from '../lib/reading';
 
 function Slider({ id, label, valueText, ...input }) {
   return (
@@ -81,7 +58,7 @@ export default function TextSettings({ settings, onChange }) {
         <div
           role="dialog"
           aria-label="تنظیمات متن"
-          className="absolute top-full mt-2 left-0 z-30 w-80 p-4 flex flex-col gap-3.5 bg-surface border border-line-strong rounded-[14px] shadow-pop"
+          className="absolute top-full mt-2 left-0 z-30 w-80 max-sm:fixed max-sm:inset-x-3 max-sm:top-1/2 max-sm:-translate-y-1/2 max-sm:w-auto max-h-[85dvh] overflow-auto p-4 flex flex-col gap-3.5 bg-surface border border-line-strong rounded-[14px] shadow-pop"
         >
           <div role="radiogroup" aria-label="فونت ترجمه" onKeyDown={onRadioKey} className="grid grid-cols-2 gap-2">
             {FONTS.map((f, i) => {
