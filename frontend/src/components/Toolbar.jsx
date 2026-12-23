@@ -62,7 +62,11 @@ export default function Toolbar({
                 {m}
               </option>
             ))}
-            {models.length === 0 && <option value="gemma4:latest">gemma4:latest</option>}
+            {selectedModel && !models.includes(selectedModel) && (
+              <option value={selectedModel} className="dark:bg-gray-800 text-gray-800 dark:text-gray-200">
+                {selectedModel} (نصب نیست)
+              </option>
+            )}
           </select>
         </div>
 

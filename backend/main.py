@@ -2,16 +2,18 @@
 Local Translate Tool - Backend API
 ابزار ترجمه لوکال با Ollama
 """
+import json
 import uuid
-import shutil
-import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
+import config
 from models.schemas import (
     TranslateRequest, RefineRequest, ChatRequest,
     TranslateResponse, ChatResponse, DocumentInfo,
@@ -30,13 +32,35 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-UPLOAD_DIR = Path("uploads")
-UPLOAD_DIR.mkdir(exist_ok=True)
+# Always backend/uploads, whichever folder the server is started from.
+# The folder is created on the first upload, not at import.
+UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
 
 # نگهداری اطلاعات فایل‌های آپلود‌شده در حافظه
 documents: dict = {}
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".epub"}
+
+OLLAMA_DOWN = "ارتباط با Ollama برقرار نشد. مطمئن شوید Ollama در حال اجراست (ollama serve)."
+
+
+@contextmanager
+def ollama_errors(action: str):
+    """Turn Ollama failures into clear HTTP errors the UI can show.
+
+    missing model -> 400, Ollama not reachable -> 503, anything else -> 500.
+    """
+    try:
+        yield
+    except HTTPException:
+        raise
+    except ollama_service.ModelNotFound as e:
+        raise HTTPException(400, str(e))
+    except (ollama_service.OllamaUnavailable, httpx.ConnectError):
+        raise HTTPException(503, OLLAMA_DOWN)
+    except Exception as e:
+        raise HTTPException(500, f"{action} error: {e}")
 
 
 # ─── 4.2  Upload ──────────────────────────────────────────────
@@ -49,22 +73,21 @@ async def upload_document(file: UploadFile = File(...)):
         raise HTTPException(400, f"Unsupported file type: {ext}. Supported: {SUPPORTED_EXTENSIONS}")
 
     doc_id = str(uuid.uuid4())
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     save_path = UPLOAD_DIR / f"{doc_id}{ext}"
 
-    # ذخیره فایل روی دیسک
-    with open(save_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    # Saving and parsing are slow, blocking work: they run in a worker
+    # thread (run_in_threadpool) so the server keeps answering other requests.
+    saved = await run_in_threadpool(_save_upload, file.file, save_path)
+    if not saved:
+        limit_mb = MAX_UPLOAD_BYTES / (1024 * 1024)
+        raise HTTPException(413, f"فایل بزرگ‌تر از سقف مجاز است ({limit_mb:g} MB).")
 
     # استخراج اطلاعات سند
     try:
-        if ext == ".pdf":
-            info = pdf_service.get_pdf_info(str(save_path))
-        elif ext == ".docx":
-            info = docx_service.get_docx_info(str(save_path))
-        elif ext == ".epub":
-            info = epub_service.get_epub_info(str(save_path))
+        info = await run_in_threadpool(_read_document, str(save_path), ext)
     except Exception as e:
-        os.remove(save_path)
+        save_path.unlink(missing_ok=True)
         raise HTTPException(500, f"Error reading file: {e}")
 
     documents[doc_id] = {
@@ -80,6 +103,36 @@ async def upload_document(file: UploadFile = File(...)):
         total_pages=info["total_pages"],
         file_type=ext.lstrip("."),
     )
+
+
+def _save_upload(source, save_path: Path) -> bool:
+    """Copy the upload to disk in 1 MB chunks. False (and no file) if it is too large."""
+    written = 0
+    with open(save_path, "wb") as f:
+        while chunk := source.read(1024 * 1024):
+            written += len(chunk)
+            if written > MAX_UPLOAD_BYTES:
+                break
+            f.write(chunk)
+    if written > MAX_UPLOAD_BYTES:
+        save_path.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def _read_document(path: str, ext: str) -> dict:
+    """Page count and, for DOCX and EPUB, every page's text, parsed once.
+
+    A PDF is read page by page from the file (it is fast and has images);
+    DOCX and EPUB pages are kept in memory so the file is not parsed again.
+    """
+    if ext == ".pdf":
+        return pdf_service.get_pdf_info(path)
+    if ext == ".docx":
+        pages = docx_service.load_docx_pages(path)
+    else:
+        pages = epub_service.load_epub_pages(path)
+    return {"total_pages": len(pages), "pages": pages}
 
 
 # ─── 4.3  Document Info ──────────────────────────────────────
@@ -98,6 +151,19 @@ async def get_document_info(doc_id: str):
     )
 
 
+@app.delete("/api/document/{doc_id}")
+async def delete_document(doc_id: str):
+    """Delete an uploaded document: its file on disk and its record in memory.
+
+    Only when the user asks (delete button); nothing is ever deleted automatically.
+    """
+    if doc_id not in documents:
+        raise HTTPException(404, "Document not found")
+    doc = documents.pop(doc_id)
+    Path(doc["path"]).unlink(missing_ok=True)
+    return {"deleted": doc_id}
+
+
 # ─── 4.4  Page Content ───────────────────────────────────────
 
 @app.get("/api/document/{doc_id}/page/{page_num}")
@@ -107,27 +173,25 @@ async def get_page_content(doc_id: str, page_num: int, text_only: bool = False):
         raise HTTPException(404, "Document not found")
 
     doc = documents[doc_id]
-    file_path = doc["path"]
-    file_type = doc["type"]
-
     try:
-        if file_type == "pdf":
-            text = pdf_service.get_pdf_page_text(file_path, page_num)
-            image_b64 = None if text_only else pdf_service.get_pdf_page_image(file_path, page_num)
-            return {"text": text, "image": image_b64, "page": page_num}
-
-        elif file_type == "docx":
-            text = docx_service.get_docx_page_text(file_path, page_num)
-            return {"text": text, "image": None, "page": page_num}
-
-        elif file_type == "epub":
-            text = epub_service.get_epub_page_text(file_path, page_num)
-            return {"text": text, "image": None, "page": page_num}
-
+        return await run_in_threadpool(_read_page, doc, page_num, text_only)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception as e:
         raise HTTPException(500, f"Error reading page: {e}")
+
+
+def _read_page(doc: dict, page_num: int, text_only: bool) -> dict:
+    """Text (and for a PDF, the image) of one page. ValueError if out of range."""
+    if doc["type"] == "pdf":
+        text = pdf_service.get_pdf_page_text(doc["path"], page_num)
+        image_b64 = None if text_only else pdf_service.get_pdf_page_image(doc["path"], page_num)
+        return {"text": text, "image": image_b64, "page": page_num}
+
+    pages = doc["pages"]
+    if page_num < 1 or page_num > len(pages):
+        raise ValueError(f"Page {page_num} out of range (1-{len(pages)})")
+    return {"text": pages[page_num - 1], "image": None, "page": page_num}
 
 
 # ─── 4.5  Translate ──────────────────────────────────────────
@@ -137,7 +201,7 @@ async def translate(req: TranslateRequest):
     """ترجمه یک متن"""
     if not req.text.strip():
         raise HTTPException(400, "Text cannot be empty")
-    try:
+    with ollama_errors("Translation"):
         translated = await ollama_service.translate_text(
             req.text,
             req.target_lang,
@@ -150,10 +214,6 @@ async def translate(req: TranslateRequest):
             source_lang=req.source_lang,
             target_lang=req.target_lang,
         )
-    except httpx.ConnectError:
-        raise HTTPException(503, "Cannot connect to Ollama. Is it running? (ollama serve)")
-    except Exception as e:
-        raise HTTPException(500, f"Translation error: {e}")
 
 
 # ─── 4.6  Translate Stream ───────────────────────────────────
@@ -164,22 +224,37 @@ async def translate_stream(req: TranslateRequest):
     if not req.text.strip():
         raise HTTPException(400, "Text cannot be empty")
 
+    # Check the model before the stream starts: once StreamingResponse has
+    # sent its 200 header, an error can only arrive as an event.
+    with ollama_errors("Translation"):
+        model = await ollama_service._resolve_model(req.model)
+
+    # NDJSON: one JSON object per line, so an error never mixes with the text.
+    #   {"type": "token", "text": "..."}   a piece of the translation
+    #   {"type": "error", "message": "..."} the stream failed; no "done" follows
+    #   {"type": "done"}                   the translation is complete
+    def event(**fields) -> str:
+        return json.dumps(fields, ensure_ascii=False) + "\n"
+
     async def generate():
         try:
             async for token in ollama_service.stream_translate(
                 req.text,
                 req.target_lang,
-                req.model,
+                model,
                 prev_context=req.prev_context or "",
                 next_context=req.next_context or "",
             ):
-                yield token
-        except httpx.ConnectError:
-            yield "\n\n❌ خطا: ارتباط با Ollama برقرار نشد. مطمئن شوید Ollama در حال اجراست."
+                yield event(type="token", text=token)
+        except (httpx.ConnectError, ollama_service.OllamaUnavailable):
+            yield event(type="error", message=OLLAMA_DOWN)
         except Exception as e:
-            yield f"\n\n❌ خطا در استریم ترجمه: {e}"
+            yield event(type="error", message=f"خطا در استریم ترجمه: {e}")
+            return
+        else:
+            yield event(type="done")
 
-    return StreamingResponse(generate(), media_type="text/plain; charset=utf-8")
+    return StreamingResponse(generate(), media_type="application/x-ndjson")
 
 
 # ─── 4.7  Chat ───────────────────────────────────────────────
@@ -191,15 +266,11 @@ async def chat(req: ChatRequest):
         raise HTTPException(400, "Selected text cannot be empty")
     if not req.question.strip():
         raise HTTPException(400, "Question cannot be empty")
-    try:
+    with ollama_errors("Chat"):
         answer = await ollama_service.chat_with_context(
             req.selected_text, req.question, req.context or "", req.model,
         )
         return ChatResponse(answer=answer)
-    except httpx.ConnectError:
-        raise HTTPException(503, "Cannot connect to Ollama. Is it running?")
-    except Exception as e:
-        raise HTTPException(500, f"Chat error: {e}")
 
 
 @app.post("/api/translate/refine", response_model=TranslateResponse)
@@ -207,7 +278,7 @@ async def refine(req: RefineRequest):
     """بهبود و بازنویسی ترجمه فعلی"""
     if not req.current_translation.strip():
         raise HTTPException(400, "Current translation cannot be empty")
-    try:
+    with ollama_errors("Refinement"):
         refined = await ollama_service.refine_translation(
             req.original_text, req.current_translation, req.target_lang, req.model
         )
@@ -216,10 +287,6 @@ async def refine(req: RefineRequest):
             source_lang="auto",
             target_lang=req.target_lang,
         )
-    except httpx.ConnectError:
-        raise HTTPException(503, "Cannot connect to Ollama. Is it running?")
-    except Exception as e:
-        raise HTTPException(500, f"Refinement error: {e}")
 
 
 # ─── 4.8  List Models & Languages ────────────────────────────
@@ -233,8 +300,9 @@ async def get_languages():
 @app.get("/api/models")
 async def get_models():
     """لیست مدل‌های نصب‌شده در Ollama"""
-    models = await ollama_service.list_models()
-    return {"models": models}
+    with ollama_errors("Model list"):
+        models = await ollama_service.list_models()
+    return {"models": models, "default": config.default_model()}
 
 
 @app.get("/api/health")

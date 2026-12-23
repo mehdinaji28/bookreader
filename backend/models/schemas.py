@@ -5,7 +5,7 @@ class TranslateRequest(BaseModel):
     text: str
     source_lang: str = "auto"
     target_lang: str = "fa"
-    model: str = "gemma4:latest"
+    model: Optional[str] = None  # None: DEFAULT_MODEL from backend/.env
     prev_context: Optional[str] = None
     next_context: Optional[str] = None
 
@@ -13,13 +13,13 @@ class RefineRequest(BaseModel):
     original_text: str
     current_translation: str
     target_lang: str = "fa"
-    model: str = "gemma4:latest"
+    model: Optional[str] = None  # None: DEFAULT_MODEL from backend/.env
 
 class ChatRequest(BaseModel):
     selected_text: str
     question: str
     context: Optional[str] = None
-    model: str = "gemma4:latest"
+    model: Optional[str] = None  # None: DEFAULT_MODEL from backend/.env
 
 class PageRequest(BaseModel):
     document_id: str
