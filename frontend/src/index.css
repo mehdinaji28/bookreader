@@ -1,1 +1,275 @@
 @import "tailwindcss";
+/* Bundle fonts locally for offline reading. */
+@import 'vazirmatn/Vazirmatn-Variable-font-face.css';
+@import '@fontsource/literata/400.css';
+@import '@fontsource/literata/500.css';
+@import '@fontsource/literata/400-italic.css';
+@import '@fontsource/parastoo/400.css';
+@import '@fontsource/parastoo/700.css';
+@import '@fontsource/estedad/400.css';
+@import '@fontsource/estedad/600.css';
+@import '@fontsource/noto-naskh-arabic/400.css';
+@import '@fontsource/noto-naskh-arabic/700.css';
+
+/* The dark theme follows the toggle in the header (the `dark` class on <html>),
+   not the operating system setting. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ─── Design tokens (house canvas "Translator redesign") ───────────────────
+   Light values from Main.dc.html, dark values from Dark.dc.html. Components use
+   them through the Tailwind colours below (bg-surface, text-ink, …), so they
+   need no dark: variants. */
+:root {
+  --page: #F4F1EA;        /* app background */
+  --bar: #F9F7F1;         /* header, drawers */
+  --surface: #FFFDF8;     /* cards, panes, menus */
+  --sunken: #EFEBE2;      /* side nav, hover, quiet fills */
+  --segment: #EAE5DA;     /* segmented control track */
+  --line: #E2DCCF;        /* borders */
+  --line-soft: #EFEBE2;   /* dividers inside a card */
+  --line-strong: #D8D1C2; /* menus, popovers */
+  --field: #A9A08C;       /* input borders, outline buttons */
+  --ink: #1E2329;         /* headings, strong text */
+  --ink-body: #2A2F36;    /* reading text */
+  --ink-2: #4A5260;       /* secondary text, icons */
+  --muted: #5E6573;       /* captions */
+  --accent: #2E6B5E;      /* the one accent */
+  --accent-strong: #1F4D43;
+  --on-accent: #FFFDF8;
+  --honey: #F3DFAE;       /* highlight only */
+  --honey-soft: #F6E9C8;
+  --honey-line: #E9CF92;
+  --honey-ink: #6B5A2E;
+  --danger: #8E3B26;
+  --danger-strong: #A23B25;
+  --danger-soft: #FBEFEA;
+  --danger-line: #E8C9BF;
+  --danger-ink: #5A3328;
+  --dot-ok: #3C9A6E;
+  --dot-wait: #B7791F;
+  --dot-bad: #B4442F;
+  --shadow-card: 0 1px 2px #1E23290A, 0 8px 24px -14px #1E23291F;
+  --shadow-pop: 0 16px 40px -18px #1E232959;
+
+  /* Reading text, changed by the Aa menu (TextSettings) */
+  --read-fa-font: 'Vazirmatn';
+  --read-size: 17px;
+  --read-leading: 1.95;
+  --read-width: 720px;
+
+  color-scheme: light;
+}
+
+.dark {
+  --page: #121518;
+  --bar: #171A1E;
+  --surface: #1E2328;
+  --sunken: #2A3037;
+  --segment: #252B31;
+  --line: #343B42;
+  --line-soft: #2A3037;
+  --line-strong: #454C54;
+  --field: #5A626B;
+  --ink: #E8E6E1;
+  --ink-body: #D6D4CE;
+  --ink-2: #B5B9BF;
+  --muted: #A0A6AD;
+  --accent: #7CC4B0;
+  --accent-strong: #A8DCCD;
+  --on-accent: #0F1A17;
+  --honey: #5A4A22;
+  --honey-soft: #3D3420;
+  --honey-line: #6B5A2E;
+  --honey-ink: #E9CF92;
+  --danger: #F0A897;
+  --danger-strong: #E58A75;
+  --danger-soft: #3A2421;
+  --danger-line: #6B3A30;
+  --danger-ink: #F3CFC6;
+  --dot-ok: #5CC495;
+  --dot-wait: #E0A84A;
+  --dot-bad: #E5735C;
+  --shadow-card: 0 1px 2px #0000000A, 0 8px 24px -14px #0000001F;
+  --shadow-pop: 0 16px 40px -18px #000000A6;
+
+  color-scheme: dark;
+}
+
+@theme inline {
+  --spacing-pane-x: 28px;
+  --spacing-pane-y: 22px;
+  --radius-2xl: 16px;
+
+  --color-page: var(--page);
+  --color-bar: var(--bar);
+  --color-surface: var(--surface);
+  --color-sunken: var(--sunken);
+  --color-segment: var(--segment);
+  --color-line: var(--line);
+  --color-line-soft: var(--line-soft);
+  --color-line-strong: var(--line-strong);
+  --color-field: var(--field);
+  --color-ink: var(--ink);
+  --color-ink-body: var(--ink-body);
+  --color-ink-2: var(--ink-2);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-soft: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  --color-on-accent: var(--on-accent);
+  --color-honey: var(--honey);
+  --color-honey-soft: var(--honey-soft);
+  --color-honey-line: var(--honey-line);
+  --color-honey-ink: var(--honey-ink);
+  --color-danger: var(--danger);
+  --color-danger-strong: var(--danger-strong);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-line: var(--danger-line);
+  --color-danger-ink: var(--danger-ink);
+  --color-dot-ok: var(--dot-ok);
+  --color-dot-wait: var(--dot-wait);
+  --color-dot-bad: var(--dot-bad);
+
+  --shadow-card: var(--shadow-card);
+  --shadow-pop: var(--shadow-pop);
+
+  --font-sans: 'Vazirmatn', system-ui, sans-serif;
+  --font-latin: 'Literata', 'Vazirmatn', Georgia, serif;
+  --font-mono: ui-monospace, Consolas, monospace;
+}
+
+/* ─── Base ──────────────────────────────────────────────────────────────── */
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  cursor: pointer;
+  font-family: inherit;
+}
+
+button:disabled,
+[aria-disabled='true'] {
+  cursor: not-allowed;
+}
+
+/* One keyboard focus ring everywhere (accent, 2 px, offset 2 px) */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@keyframes pulse-soft {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.animate-pulse-soft {
+  animation: pulse-soft 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ─── Reading text ──────────────────────────────────────────────────────── */
+/* Translation (Persian by default): the font, size and line height come from
+   the Aa menu through the --read-* variables. */
+.reading-fa {
+  font-family: var(--read-fa-font), 'Vazirmatn', sans-serif;
+  font-size: var(--read-size);
+  line-height: var(--read-leading);
+  color: var(--ink-body);
+}
+
+/* Source text: Literata for Latin script, the Persian font for anything else */
+.reading-src {
+  font-family: 'Literata', var(--read-fa-font), 'Vazirmatn', Georgia, serif;
+  font-size: var(--read-size);
+  line-height: calc(var(--read-leading) * 1.75 / 1.95);
+  color: var(--ink-body);
+}
+
+.reading-fa p,
+.reading-src p {
+  margin: 0 0 0.75em;
+}
+
+.reading-fa h1,
+.reading-fa h2,
+.reading-fa h3 {
+  margin: 0.6em 0 0.4em;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.reading-fa h1 {
+  font-size: 1.35em;
+}
+
+.reading-fa h2 {
+  font-size: 1.2em;
+}
+
+.reading-fa h3 {
+  font-size: 1.05em;
+}
+
+.reading-fa ul,
+.reading-fa ol {
+  margin: 0 0 0.75em;
+  padding-inline-start: 1.4em;
+}
+
+.reading-fa ul {
+  list-style: disc;
+}
+
+.reading-fa ol {
+  list-style: decimal;
+}
+
+.reading-fa strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.reading-fa blockquote {
+  margin: 0 0 0.75em;
+  padding-inline-start: 0.9em;
+  border-inline-start: 2px solid var(--line-strong);
+  color: var(--ink-2);
+}
+
+.reading-fa code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--sunken);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+/* Text the user selects: the honey highlight of the design */
+.reading-fa ::selection,
+.reading-src ::selection {
+  background: var(--honey);
+  color: inherit;
+}
