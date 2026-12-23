@@ -1,10 +1,11 @@
 import httpx
 import json
 import re
+import time
 from typing import AsyncGenerator
 
-OLLAMA_BASE_URL = "http://127.0.0.1:11434"
-DEFAULT_MODEL = "gemma4:latest"
+import config
+
 
 SUPPORTED_LANGUAGES = {
     "fa": {"name": "فارسی (Persian)", "target_name": "Persian (Farsi)"},
@@ -18,6 +19,27 @@ SUPPORTED_LANGUAGES = {
     "zh": {"name": "中文 (Chinese)", "target_name": "Chinese"},
 }
 
+class OllamaError(Exception):
+    """Ollama answered with an error (for example out of memory)."""
+
+
+async def _raise_for_ollama_error(response: httpx.Response) -> None:
+    """Raise OllamaError with Ollama's own message when the answer is not 2xx.
+
+    Ollama explains a refusal in a JSON body, e.g. {"error": "model requires
+    more system memory ..."}; raise_for_status() would throw that away.
+    """
+    if response.is_success:
+        return
+    await response.aread()  # a stream's body is not read yet
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    message = body.get("error") if isinstance(body, dict) else None
+    raise OllamaError(message or f"Ollama answered {response.status_code}: {response.text[:200]}")
+
+
 # کش قابلیت تفکر مدل‌ها تا فقط برای مدل‌های thinking مثل gemma4 ارسال think=False انجام شود
 _thinking_support_cache: dict[str, bool] = {}
 
@@ -26,28 +48,92 @@ def get_target_name(lang_code: str) -> str:
     return SUPPORTED_LANGUAGES.get(lang_code, {}).get("target_name", lang_code)
 
 
-async def list_models() -> list[str]:
-    """لیست مدل‌های موجود در Ollama"""
-    async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-        try:
-            response = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
+class ModelNotFound(Exception):
+    """The requested model is not installed in Ollama."""
+
+    def __init__(self, model: str):
+        self.model = model
+        super().__init__(f"مدل {model} نصب نیست — ollama pull {model}")
+
+
+class OllamaUnavailable(Exception):
+    """Ollama does not answer (not running, or wrong address)."""
+
+
+# Timeouts toward Ollama, in seconds. frontend/src/services/api.js (TIMEOUTS)
+# waits a little longer than these, so the backend's clear error arrives first.
+# - GENERATE_TIMEOUT: translate, refine, chat (no stream). Ollama answers only
+#   at the end, so this is the whole job: cold model load + reading the prompt
+#   + writing the answer.
+# - STREAM_TIMEOUT: the longest silence between two pieces of a stream. The
+#   first piece is the slow one (cold load + reading a full page).
+GENERATE_TIMEOUT = 180.0
+STREAM_TIMEOUT = 240.0
+
+# Context window (num_ctx): the most tokens one call can hold, prompt AND
+# answer together. Without it Ollama uses its own small default and silently
+# cuts the start of a long prompt, so every call sends it.
+# Measured with qwen3:4b-instruct on a full book page (2315 characters,
+# 2026-12-23): translation prompt 984 tokens + Persian answer 1268 tokens =
+# 2252. The Persian answer takes about twice the tokens of the English text.
+# Refine is the largest call: original page + draft translation in the prompt,
+# then a whole new translation as the answer, about 3300 tokens for that page
+# and about 4500 for a 3000-character EPUB page. 4096 is too tight; 8192 leaves
+# room for longer pages. A larger window costs GPU memory (KV cache), so check
+# `ollama ps` shows 100% GPU after changing it.
+NUM_CTX = 8192
+
+MODELS_CACHE_SECONDS = 30.0
+# (time it was read, model names); None until the first read
+_models_cache: tuple[float, list[str]] | None = None
+
+
+async def list_models(fresh: bool = False) -> list[str]:
+    """Installed models in Ollama, cached for MODELS_CACHE_SECONDS.
+
+    Raises OllamaUnavailable when Ollama cannot be reached, instead of
+    returning an empty list that would look like "no models installed".
+    """
+    global _models_cache
+    now = time.monotonic()
+    if not fresh and _models_cache and now - _models_cache[0] < MODELS_CACHE_SECONDS:
+        return _models_cache[1]
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            response = await client.get(f"{config.ollama_base_url()}/api/tags")
             response.raise_for_status()
             data = response.json()
-            return [m["name"] for m in data.get("models", [])]
-        except Exception:
-            return []
+    except httpx.HTTPError as e:
+        raise OllamaUnavailable(str(e)) from e
+
+    models = [m["name"] for m in data.get("models", [])]
+    _models_cache = (now, models)
+    return models
 
 
-async def _resolve_model(model: str) -> str:
-    models = await list_models()
-    if not models:
-        return model or DEFAULT_MODEL
+async def _resolve_model(model: str | None) -> str:
+    """The installed model with exactly this name, or `name:latest`.
+
+    No guessing: a name that is not installed raises ModelNotFound, so a
+    different model never translates in its place without the user knowing.
+    """
+    model = model or config.default_model()
+    found = _match_model(model, await list_models())
+    if found is None:
+        # not in the cached list: maybe it was pulled a moment ago, so ask again
+        found = _match_model(model, await list_models(fresh=True))
+    if found is None:
+        raise ModelNotFound(model)
+    return found
+
+
+def _match_model(model: str, models: list[str]) -> str | None:
     if model in models:
         return model
-    for m in models:
-        if m.startswith(model) or model.startswith(m.split(":")[0]):
-            return m
-    return models[0]
+    if ":" not in model and f"{model}:latest" in models:
+        return f"{model}:latest"
+    return None
 
 
 async def _supports_thinking(model: str) -> bool:
@@ -58,7 +144,7 @@ async def _supports_thinking(model: str) -> bool:
     supports = False
     try:
         async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
-            resp = await client.post(f"{OLLAMA_BASE_URL}/api/show", json={"name": model})
+            resp = await client.post(f"{config.ollama_base_url()}/api/show", json={"name": model})
             if resp.status_code == 200:
                 caps = resp.json().get("capabilities", [])
                 supports = "thinking" in caps
@@ -131,7 +217,7 @@ def _is_valid_translation(original_text: str, translated_text: str, target_lang:
 async def translate_text(
     text: str,
     target_lang: str = "fa",
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     attempt: int = 1,
     prev_context: str = "",
     next_context: str = "",
@@ -154,6 +240,7 @@ async def translate_text(
         "stream": False,
         "keep_alive": "15m",
         "options": {
+            "num_ctx": NUM_CTX,
             "temperature": 0.25 if attempt == 1 else 0.4,
             "top_p": 0.9,
         },
@@ -161,9 +248,9 @@ async def translate_text(
     if await _supports_thinking(model):
         payload["think"] = False
 
-    async with httpx.AsyncClient(timeout=180.0, trust_env=False) as client:
-        response = await client.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload)
-        response.raise_for_status()
+    async with httpx.AsyncClient(timeout=GENERATE_TIMEOUT, trust_env=False) as client:
+        response = await client.post(f"{config.ollama_base_url()}/api/generate", json=payload)
+        await _raise_for_ollama_error(response)
         result = response.json()
         translated = result.get("response", "").strip()
 
@@ -184,7 +271,7 @@ async def refine_translation(
     original_text: str,
     current_translation: str,
     target_lang: str = "fa",
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
 ) -> str:
     """بازنویسی و بهبود ترجمه فعلی برای خوانایی و شیوایی بیشتر"""
     model = await _resolve_model(model)
@@ -217,6 +304,7 @@ POLISHED TRANSLATION:"""
         "stream": False,
         "keep_alive": "15m",
         "options": {
+            "num_ctx": NUM_CTX,
             "temperature": 0.35,
             "top_p": 0.9,
         },
@@ -224,9 +312,9 @@ POLISHED TRANSLATION:"""
     if await _supports_thinking(model):
         payload["think"] = False
 
-    async with httpx.AsyncClient(timeout=180.0, trust_env=False) as client:
-        response = await client.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload)
-        response.raise_for_status()
+    async with httpx.AsyncClient(timeout=GENERATE_TIMEOUT, trust_env=False) as client:
+        response = await client.post(f"{config.ollama_base_url()}/api/generate", json=payload)
+        await _raise_for_ollama_error(response)
         result = response.json()
         return result.get("response", "").strip()
 
@@ -235,7 +323,7 @@ async def chat_with_context(
     selected_text: str,
     question: str,
     context: str = "",
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
 ) -> str:
     """چت با هوش مصنوعی بر اساس متن انتخاب‌شده"""
     model = await _resolve_model(model)
@@ -260,15 +348,16 @@ Instructions:
         "stream": False,
         "keep_alive": "15m",
         "options": {
+            "num_ctx": NUM_CTX,
             "temperature": 0.6,
         },
     }
     if await _supports_thinking(model):
         payload["think"] = False
 
-    async with httpx.AsyncClient(timeout=180.0, trust_env=False) as client:
-        response = await client.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload)
-        response.raise_for_status()
+    async with httpx.AsyncClient(timeout=GENERATE_TIMEOUT, trust_env=False) as client:
+        response = await client.post(f"{config.ollama_base_url()}/api/generate", json=payload)
+        await _raise_for_ollama_error(response)
         result = response.json()
         return result.get("response", "").strip()
 
@@ -276,7 +365,7 @@ Instructions:
 async def stream_translate(
     text: str,
     target_lang: str = "fa",
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     prev_context: str = "",
     next_context: str = "",
 ) -> AsyncGenerator[str, None]:
@@ -291,6 +380,7 @@ async def stream_translate(
         "stream": True,
         "keep_alive": "15m",
         "options": {
+            "num_ctx": NUM_CTX,
             "temperature": 0.25,
             "top_p": 0.9,
         },
@@ -298,18 +388,21 @@ async def stream_translate(
     if await _supports_thinking(model):
         payload["think"] = False
 
-    async with httpx.AsyncClient(timeout=240.0, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=STREAM_TIMEOUT, trust_env=False) as client:
         async with client.stream(
             "POST",
-            f"{OLLAMA_BASE_URL}/api/generate",
+            f"{config.ollama_base_url()}/api/generate",
             json=payload,
         ) as response:
-            response.raise_for_status()
+            await _raise_for_ollama_error(response)
             async for line in response.aiter_lines():
-                if line:
-                    try:
-                        data = json.loads(line)
-                        if token := data.get("response"):
-                            yield token
-                    except json.JSONDecodeError:
-                        continue
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if error := data.get("error"):
+                    raise OllamaError(error)
+                if token := data.get("response"):
+                    yield token

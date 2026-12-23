@@ -8,3 +8,4 @@ ebooklib==0.18
 beautifulsoup4==4.12.3
 pydantic==2.10.3
 aiofiles==24.1.0
+python-dotenv==1.0.1

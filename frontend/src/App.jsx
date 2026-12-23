@@ -1,23 +1,30 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { FiTrash2 } from 'react-icons/fi';
 import Toolbar from './components/Toolbar';
 import DocumentViewer from './components/DocumentViewer';
 import TranslationPanel from './components/TranslationPanel';
 import ChatBox from './components/ChatBox';
+import ErrorBar from './components/ErrorBar';
 import {
   uploadFile,
+  deleteDocument,
   getPageContent,
   streamTranslateText,
   refineTranslation,
   chatWithAI,
   getModels,
-  getLanguages
+  getLanguages,
+  errorMessage,
+  isAbort,
 } from './services/api';
 
 export default function App() {
   // ─── تم و تنظیمات پایه ───────────────────────────────────
   const [dark, setDark] = useState(() => localStorage.getItem('dark') === 'true');
+  const [error, setError] = useState('');
   const [models, setModels] = useState([]);
-  const [selectedModel, setSelectedModel] = useState('gemma4:latest');
+  // the last model the user picked survives a page refresh
+  const [selectedModel, setSelectedModel] = useState(() => localStorage.getItem('model') || '');
   const [languages, setLanguages] = useState({
     fa: { name: 'فارسی (Persian)', target_name: 'Persian (Farsi)' },
     en: { name: 'English', target_name: 'English' },
@@ -29,6 +36,9 @@ export default function App() {
 
   // ─── وضعیت سند و صفحات ──────────────────────────────────
   const [docId, setDocId] = useState(null);
+  // The open document's id, readable inside async code. A reply that arrives
+  // for another id (the document was deleted or replaced meanwhile) is ignored.
+  const docIdRef = useRef(null);
   const [docInfo, setDocInfo] = useState(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageData, setPageData] = useState(null);
@@ -60,13 +70,17 @@ export default function App() {
   // دریافت مدل‌ها و زبان‌های فعال از سرور
   useEffect(() => {
     getModels()
-      .then((m) => {
-        if (m && m.length > 0) {
-          setModels(m);
-          setSelectedModel(m[0]);
+      .then(({ models: installed, default: defaultModel }) => {
+        setModels(installed);
+        // keep the remembered model if it is still installed; otherwise the
+        // default from backend/.env (if that is missing too, the backend says
+        // which model to pull when the user translates)
+        setSelectedModel((saved) => (saved && installed.includes(saved) ? saved : defaultModel));
+        if (installed.length === 0) {
+          setError('هیچ مدلی در Ollama نصب نیست. یک مدل نصب کنید: ollama pull ' + defaultModel);
         }
       })
-      .catch(() => setModels(['gemma4:latest']));
+      .catch((err) => setError('فهرست مدل‌ها گرفته نشد: ' + errorMessage(err)));
 
     getLanguages()
       .then((langs) => {
@@ -77,6 +91,10 @@ export default function App() {
       .catch((err) => console.error('Error fetching languages:', err));
   }, []);
 
+  useEffect(() => {
+    if (selectedModel) localStorage.setItem('model', selectedModel);
+  }, [selectedModel]);
+
   // بارگذاری صفحه جاری
   const loadPage = useCallback(async (dId, page) => {
     if (!dId) return;
@@ -84,15 +102,17 @@ export default function App() {
     setActionType(null);
     try {
       const data = await getPageContent(dId, page);
+      if (docIdRef.current !== dId) return;
       setPageData(data);
       if (data?.text) {
         pageTextsRef.current[page] = data.text;
       }
     } catch (err) {
-      console.error('Error loading page:', err);
+      if (docIdRef.current !== dId) return;
+      setError('خطا در خواندن صفحه: ' + errorMessage(err));
       setPageData(null);
     } finally {
-      setPageLoading(false);
+      if (docIdRef.current === dId) setPageLoading(false);
     }
   }, []);
 
@@ -106,6 +126,7 @@ export default function App() {
     try {
       setPageLoading(true);
       const info = await uploadFile(file);
+      docIdRef.current = info.document_id;
       setDocId(info.document_id);
       setDocInfo(info);
       setCurrentPage(1);
@@ -113,10 +134,44 @@ export default function App() {
       pageTextsRef.current = {};
       setSelectedText('');
     } catch (err) {
-      alert('خطا در بارگذاری فایل: ' + (err.response?.data?.detail || err.message));
+      setError('خطا در بارگذاری فایل: ' + errorMessage(err));
     } finally {
       setPageLoading(false);
     }
+  };
+
+  // حذف سند فعلی از سرور (فایل و رکورد)، فقط با تأیید کاربر
+  const handleDeleteDocument = async () => {
+    if (!docId) return;
+    const ok = window.confirm(
+      `«${docInfo?.filename}» از سرور پاک شود؟\nفایل آپلودشده و ترجمه‌های این جلسه از بین می‌روند.`
+    );
+    if (!ok) return;
+    try {
+      await deleteDocument(docId);
+    } catch (err) {
+      // 404: the server no longer knows it (e.g. it restarted), so it is gone already
+      if (err?.response?.status !== 404) {
+        setError('خطا در حذف سند: ' + errorMessage(err));
+        return;
+      }
+    }
+    closeDocument();
+  };
+
+  // Back to the empty state. Only after the delete worked, so a failed delete
+  // (409) leaves the translation running.
+  const closeDocument = () => {
+    abortControllerRef.current?.abort();
+    docIdRef.current = null;
+    setDocId(null);
+    setDocInfo(null);
+    setPageData(null);
+    setPageLoading(false); // a page that was still loading will be ignored
+    setCurrentPage(1);
+    setTranslationsCache({});
+    pageTextsRef.current = {};
+    setSelectedText('');
   };
 
   const handlePageChange = (page) => {
@@ -127,6 +182,7 @@ export default function App() {
 
   // دریافت کانتکست انتهای صفحه قبل و ابتدای صفحه بعد
   const getBoundaryContext = async () => {
+    const dId = docId;
     let prevContext = '';
     let nextContext = '';
 
@@ -137,7 +193,7 @@ export default function App() {
         try {
           const prevData = await getPageContent(docId, currentPage - 1, true);
           prevText = prevData?.text || '';
-          pageTextsRef.current[currentPage - 1] = prevText;
+          if (docIdRef.current === dId) pageTextsRef.current[currentPage - 1] = prevText;
         } catch {}
       }
       if (prevText) {
@@ -152,7 +208,7 @@ export default function App() {
         try {
           const nextData = await getPageContent(docId, currentPage + 1, true);
           nextText = nextData?.text || '';
-          pageTextsRef.current[currentPage + 1] = nextText;
+          if (docIdRef.current === dId) pageTextsRef.current[currentPage + 1] = nextText;
         } catch {}
       }
       if (nextText) {
@@ -170,10 +226,14 @@ export default function App() {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
-    abortControllerRef.current = new AbortController();
+    // this run's own controller: the ref may be cleared (Stop) or replaced
+    // (a refine started after Stop) while this run is still awaiting
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     setTranslateLoading(true);
     setActionType('translate');
+    setError('');
 
     // پاک کردن موقت ترجمه صفحه جاری برای شروع استریم نو
     const cacheKey = `${currentPage}_${targetLang}`;
@@ -184,6 +244,7 @@ export default function App() {
 
     try {
       const { prevContext, nextContext } = await getBoundaryContext();
+      if (controller.signal.aborted) return; // Stop was pressed meanwhile
 
       await streamTranslateText({
         text: pageData.text,
@@ -191,7 +252,7 @@ export default function App() {
         model: selectedModel,
         prevContext,
         nextContext,
-        signal: abortControllerRef.current.signal,
+        signal: controller.signal,
         onChunk: (accumulated) => {
           setTranslationsCache((prev) => ({
             ...prev,
@@ -200,13 +261,21 @@ export default function App() {
         },
       });
     } catch (err) {
-      if (err.name !== 'AbortError') {
-        alert('خطا در ترجمه: ' + (err.message || err));
+      if (!isAbort(err)) {
+        // a half-finished translation that ended in an error is not kept
+        setTranslationsCache((prev) => {
+          const next = { ...prev };
+          delete next[cacheKey];
+          return next;
+        });
+        setError('خطا در ترجمه: ' + errorMessage(err));
       }
     } finally {
-      setTranslateLoading(false);
-      setActionType(null);
-      abortControllerRef.current = null;
+      if (abortControllerRef.current === controller) {
+        setTranslateLoading(false);
+        setActionType(null);
+        abortControllerRef.current = null;
+      }
     }
   };
 
@@ -222,24 +291,37 @@ export default function App() {
   // ویرایش و بازنویسی پیشرفته ترجمه (Refine)
   const handleRefine = async () => {
     if (!pageData?.text || !activeTranslation) return;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    // the same stop button cancels a refine too
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setTranslateLoading(true);
     setActionType('refine');
+    setError('');
     try {
       const result = await refineTranslation(
         pageData.text,
         activeTranslation,
         targetLang,
-        selectedModel
+        selectedModel,
+        controller.signal
       );
       setTranslationsCache((prev) => ({
         ...prev,
         [`${currentPage}_${targetLang}`]: result.translated_text,
       }));
     } catch (err) {
-      alert('خطا در ویرایش ترجمه: ' + (err.response?.data?.detail || err.message));
+      if (!isAbort(err)) {
+        setError('خطا در ویرایش ترجمه: ' + errorMessage(err));
+      }
     } finally {
-      setTranslateLoading(false);
-      setActionType(null);
+      if (abortControllerRef.current === controller) {
+        setTranslateLoading(false);
+        setActionType(null);
+        abortControllerRef.current = null;
+      }
     }
   };
 
@@ -256,6 +338,8 @@ export default function App() {
     try {
       const result = await chatWithAI(text, question, pageData?.text || '', selectedModel);
       return result.answer;
+    } catch (err) {
+      throw new Error(errorMessage(err), { cause: err });
     } finally {
       setChatLoading(false);
     }
@@ -275,6 +359,8 @@ export default function App() {
         dark={dark}
         onToggleDark={() => setDark(!dark)}
       />
+
+      <ErrorBar message={error} onClose={() => setError('')} />
 
       {/* محیط اصلی ۳ ستونه */}
       <main className="flex-1 flex gap-3 p-3 overflow-hidden select-text">
@@ -324,6 +410,15 @@ export default function App() {
             <span>• تعداد کل صفحات: {docInfo.total_pages}</span>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              onClick={handleDeleteDocument}
+              className="flex items-center gap-1 px-2 py-0.5 rounded text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/30"
+              title="فایل این سند از سرور پاک می‌شود"
+            >
+              <FiTrash2 size={12} />
+              حذف این سند
+            </button>
+            <span>|</span>
             <span>مدل: <strong className="text-gray-700 dark:text-gray-200">{selectedModel}</strong></span>
             <span>|</span>
             <span>زبان مقصد: <strong className="text-blue-600 dark:text-blue-400">{languages[targetLang]?.name || targetLang}</strong></span>

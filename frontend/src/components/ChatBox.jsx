@@ -22,8 +22,11 @@ export default function ChatBox({ selectedText, onClearSelectedText, onChat, loa
     try {
       const answer = await onChat(selectedText || '', currentQ);
       setMessages((prev) => [...prev, { role: 'ai', content: answer }]);
-    } catch {
-      setMessages((prev) => [...prev, { role: 'ai', content: '❌ خطا در دریافت پاسخ از هوش مصنوعی.' }]);
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        { role: 'ai', content: '❌ خطا در دریافت پاسخ: ' + (err?.message || 'نامشخص'), error: true },
+      ]);
     }
   };
 

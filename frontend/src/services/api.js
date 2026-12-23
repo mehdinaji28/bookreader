@@ -1,16 +1,43 @@
 import axios from 'axios';
 
+// All frontend timeouts in one place (milliseconds).
+// Calls that wait for Ollama wait longer than the backend does
+// (backend/services/ollama_service.py: GENERATE_TIMEOUT = 180 s,
+// STREAM_TIMEOUT = 240 s), so the backend's clear error message arrives
+// before the browser gives up.
+export const TIMEOUTS = {
+  default: 60_000, // page, document info, models, languages
+  upload: 120_000, // a large book: saving + reading it once
+  generate: 200_000, // chat and refine: backend 180 s + margin
+  streamSilence: 250_000, // longest silence in a stream: backend 240 s + margin
+};
+
 const API = axios.create({
   baseURL: '/api',
-  timeout: 60_000,
+  timeout: TIMEOUTS.default,
 });
+
+// A readable message for the error bar: the backend's `detail` when there is one.
+export function errorMessage(err) {
+  const detail = err?.response?.data?.detail;
+  if (detail) return typeof detail === 'string' ? detail : JSON.stringify(detail);
+  if (err?.code === 'ECONNABORTED') {
+    return 'زمان انتظار برای پاسخ تمام شد (Timeout). Ollama و Backend را بررسی کنید.';
+  }
+  return err?.message || String(err);
+}
+
+// Whether the user cancelled the request (stop button), so no error is shown.
+export function isAbort(err) {
+  return err?.name === 'AbortError' || err?.name === 'CanceledError' || axios.isCancel(err);
+}
 
 // ─── Upload ──────────────────────────────────────────────────
 
 export async function uploadFile(file) {
   const form = new FormData();
   form.append('file', file);
-  const { data } = await API.post('/upload', form);
+  const { data } = await API.post('/upload', form, { timeout: TIMEOUTS.upload });
   return data;
 }
 
@@ -18,6 +45,12 @@ export async function uploadFile(file) {
 
 export async function getDocumentInfo(docId) {
   const { data } = await API.get(`/document/${docId}/info`);
+  return data;
+}
+
+// Deletes the uploaded file and its record on the server.
+export async function deleteDocument(docId) {
+  const { data } = await API.delete(`/document/${docId}`);
   return data;
 }
 
@@ -30,21 +63,21 @@ export async function getPageContent(docId, pageNum, textOnly = false) {
 
 // ─── Translate (Sync & Stream) ───────────────────────────────
 
-export async function translateText(text, targetLang = 'fa', model = 'gemma4:latest', prevContext = '', nextContext = '') {
+export async function translateText(text, targetLang = 'fa', model, prevContext = '', nextContext = '') {
   const { data } = await API.post('/translate', {
     text,
     target_lang: targetLang,
     model,
     prev_context: prevContext,
     next_context: nextContext,
-  });
+  }, { timeout: TIMEOUTS.generate });
   return data;
 }
 
 export async function streamTranslateText({
   text,
   targetLang = 'fa',
-  model = 'gemma4:latest',
+  model,
   prevContext = '',
   nextContext = '',
   onChunk,
@@ -68,7 +101,7 @@ export async function streamTranslateText({
     timeoutId = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 45_000);
+    }, TIMEOUTS.streamSilence);
   };
 
   resetInactivityTimer();
@@ -89,24 +122,52 @@ export async function streamTranslateText({
 
     if (!response.ok) {
       const errText = await response.text();
-      throw new Error(errText || `خطای سرور: ${response.status}`);
+      let detail = errText;
+      try {
+        detail = JSON.parse(errText).detail || errText;
+      } catch {
+        // not JSON: keep the raw text
+      }
+      throw new Error(detail || `خطای سرور: ${response.status}`);
     }
 
+    // The body is NDJSON: one JSON event per line (token / error / done).
+    // A network chunk can end in the middle of a line, so the unfinished
+    // part waits in `pending` until the rest of it arrives.
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let accumulated = '';
+    let pending = '';
+    let finished = false;
+
+    const handleLine = (line) => {
+      if (!line.trim()) return;
+      const event = JSON.parse(line);
+      if (event.type === 'token') {
+        accumulated += event.text;
+        if (onChunk) onChunk(accumulated, event.text);
+      } else if (event.type === 'error') {
+        throw new Error(event.message || 'خطای ناشناخته در ترجمه');
+      } else if (event.type === 'done') {
+        finished = true;
+      }
+    };
 
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       resetInactivityTimer();
-      const chunk = decoder.decode(value, { stream: true });
-      accumulated += chunk;
-      if (onChunk) {
-        onChunk(accumulated, chunk);
-      }
+      pending += decoder.decode(value, { stream: true });
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      lines.forEach(handleLine);
     }
+    pending += decoder.decode();
+    handleLine(pending);
 
+    if (!finished) {
+      throw new Error('ارتباط با سرور وسط ترجمه قطع شد؛ ترجمه کامل نیست.');
+    }
     return accumulated;
   } catch (err) {
     if (timedOut) {
@@ -121,33 +182,42 @@ export async function streamTranslateText({
   }
 }
 
-export async function refineTranslation(originalText, currentTranslation, targetLang = 'fa', model = 'gemma4:latest') {
-  const { data } = await API.post('/translate/refine', {
-    original_text: originalText,
-    current_translation: currentTranslation,
-    target_lang: targetLang,
-    model,
-  });
+export async function refineTranslation(originalText, currentTranslation, targetLang = 'fa', model, signal) {
+  const { data } = await API.post(
+    '/translate/refine',
+    {
+      original_text: originalText,
+      current_translation: currentTranslation,
+      target_lang: targetLang,
+      model,
+    },
+    { timeout: TIMEOUTS.generate, signal },
+  );
   return data;
 }
 
 // ─── Chat ────────────────────────────────────────────────────
 
-export async function chatWithAI(selectedText, question, context = '', model = 'gemma4:latest') {
-  const { data } = await API.post('/chat', {
-    selected_text: selectedText,
-    question,
-    context,
-    model,
-  });
+export async function chatWithAI(selectedText, question, context = '', model) {
+  const { data } = await API.post(
+    '/chat',
+    {
+      selected_text: selectedText,
+      question,
+      context,
+      model,
+    },
+    { timeout: TIMEOUTS.generate },
+  );
   return data;
 }
 
 // ─── Meta (Models & Languages) ───────────────────────────────
 
+// { models: [...installed names], default: DEFAULT_MODEL from backend/.env }
 export async function getModels() {
   const { data } = await API.get('/models');
-  return data.models;
+  return data;
 }
 
 export async function getLanguages() {
