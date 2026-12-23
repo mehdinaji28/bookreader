@@ -3,7 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import { FiSend, FiTrash2, FiX } from 'react-icons/fi';
 import { fa } from '../lib/ui';
 
-export default function ChatDrawer({ open, onClose, selectedText, onClearSelectedText, onChat, loading }) {
+export default function ChatDrawer({ open, onClose, selectedText, onClearSelectedText, onChat, onCancelChat, loading }) {
   const [question, setQuestion] = useState('');
   const [messages, setMessages] = useState([]);
   const inputRef = useRef(null);
@@ -28,6 +28,7 @@ export default function ChatDrawer({ open, onClose, selectedText, onClearSelecte
 
     try {
       const answer = await onChat(selectedText || '', currentQ);
+      if (answer === null) return; // Cleared while waiting for a reply.
       setMessages((prev) => [...prev, { role: 'ai', content: answer }]);
     } catch (err) {
       // the error stays inside the chat, never in a translation
@@ -58,7 +59,10 @@ export default function ChatDrawer({ open, onClose, selectedText, onClearSelecte
         {messages.length > 0 && (
           <button
             type="button"
-            onClick={() => setMessages([])}
+            onClick={() => {
+              onCancelChat();
+              setMessages([]);
+            }}
             aria-label="پاک کردن گفتگو"
             title="پاک کردن گفتگو"
             className="w-9 h-9 rounded-lg flex items-center justify-center text-ink-2 hover:bg-sunken"

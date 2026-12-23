@@ -128,7 +128,7 @@ export default function TranslationPane({
 
   const text = entry?.text || '';
   const rtl = ['fa', 'ar'].includes(targetLang);
-  const waiting = (busy === 'translate' || prefetch.here) && !text;
+  const waiting = (busy === 'translate' || prefetch.here || prefetch.queued) && !text;
   const percent = sourceText ? Math.min(99, Math.round((text.length / sourceText.length) * 100)) : 0;
 
   const copy = () => {
@@ -254,7 +254,8 @@ export default function TranslationPane({
           ) : waiting ? (
             <div className="flex flex-col gap-3 pt-1" aria-live="polite">
               <p role="status" className="m-0 text-[13px] text-muted">
-                {prefetch.here ? 'در حال پیش‌ترجمهٔ این صفحه…' : 'در حال خواندن صفحه و آماده شدن مدل…'}
+                {prefetch.queued ? 'در صف · منتظر کارت گرافیک'
+                  : prefetch.here ? 'در حال پیش‌ترجمهٔ این صفحه…' : 'در حال خواندن صفحه و آماده شدن مدل…'}
               </p>
               {['88%', '100%', '72%'].map((w, i) => (
                 <span key={i} className="block h-3 rounded-md bg-sunken animate-pulse-soft" style={{ width: w }} />

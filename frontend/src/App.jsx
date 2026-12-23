@@ -102,6 +102,9 @@ export default function App() {
   const [preTranslate, setPreTranslate] = useStoredState('preTranslate', false);
   const background = useRef(null);
   const [prefetching, setPrefetching] = useState(null);
+  // Keep the destination while chat borrows the model, even on the last page
+  // where there is no next-page rule to schedule it again.
+  const [queuedHere, setQueuedHere] = useState(false);
   const cacheKey = `${currentPage}_${targetLang}`;
   const busyHere = busy?.key === cacheKey ? busy.action : null;
   const activeEntry = translations[cacheKey];
@@ -265,6 +268,7 @@ export default function App() {
       setPageData(null);
       setPageLoading(true);
       closeLookup();
+      setQueuedHere(false);
       setSelectedText('');
       setCurrentPage(page);
     }
@@ -314,6 +318,7 @@ export default function App() {
   const handleTranslate = async (resume = false) => {
     if (!pageData?.text) return;
 
+    setQueuedHere(false);
     background.current?.abort();
     abortControllerRef.current?.abort();
     // this run's own controller: the ref may be cleared (Stop) or replaced
@@ -483,17 +488,29 @@ export default function App() {
     setLookup(null);
   };
 
+  const cancelChat = () => {
+    chatRequest.current?.abort();
+    chatRequest.current = null;
+    setChatLoading(false);
+  };
+
   const resetConversation = () => {
     closeLookup();
-    chatRequest.current?.abort();
-    setChatLoading(false);
+    cancelChat();
+    setQueuedHere(false);
+    setPrefetching(null);
     setSelectedText('');
     setShortcuts(false);
   };
 
+  const pauseForChat = () => {
+    if (prefetching === cacheKey) setQueuedHere(true);
+    background.current?.abort();
+  };
+
   const handleTextSelect = async (text, rect = window.getSelection()?.getRangeAt(0).getBoundingClientRect()) => {
     if (!rect || !text) return;
-    background.current?.abort();
+    pauseForChat();
     lookupRequest.current?.abort();
     const controller = new AbortController();
     lookupRequest.current = controller;
@@ -509,17 +526,23 @@ export default function App() {
 
   const handleChat = async (text, question) => {
     if (!text && !pageData?.text) throw new Error('متنی برای پرسش در این صفحه نیست.');
-    background.current?.abort();
+    pauseForChat();
     const controller = new AbortController();
     chatRequest.current = controller;
     setChatLoading(true);
     try {
       const result = await chatWithAI(text || pageData.text, question, text ? pageData?.text : '', selectedModel, controller.signal);
+      if (controller.signal.aborted) return null;
+      if (!result.answer?.trim()) throw new Error('پاسخی دریافت نشد.');
       return result.answer;
     } catch (err) {
+      if (controller.signal.aborted) return null;
       throw new Error(errorMessage(err), { cause: err });
     } finally {
-      if (!controller.signal.aborted) setChatLoading(false);
+      if (chatRequest.current === controller) {
+        chatRequest.current = null;
+        setChatLoading(false);
+      }
     }
   };
 
@@ -563,7 +586,7 @@ export default function App() {
     !translations[nextKey] && !pageErrors[nextKey]);
   const lookingUp = Boolean(lookup && !lookup.answer && !lookup.error);
   const modelOccupied = busy || chatLoading || lookingUp;
-  const visitingJob = prefetching === cacheKey && !activeEntry && !pageErrors[cacheKey];
+  const visitingJob = (queuedHere || prefetching === cacheKey) && !activeEntry && !pageErrors[cacheKey];
   const jobPage = !preTranslate || modelOccupied ? null
     : visitingJob ? currentPage : shouldQueue ? currentPage + 1 : null;
 
@@ -596,6 +619,7 @@ export default function App() {
         if (background.current === controller) {
           background.current = null;
           setPrefetching(null);
+          if (!signal.aborted) setQueuedHere(false);
         }
       }
     }
@@ -630,10 +654,14 @@ export default function App() {
       onContinue={() => handleTranslate(true)}
       prefetch={{
         enabled: preTranslate,
-        toggle: () => setPreTranslate((value) => !value),
+        toggle: () => {
+          setQueuedHere(false);
+          setPreTranslate((value) => !value);
+        },
         status: prefetchStatus,
         ready: Boolean(nextReady),
         here: visitingJob && jobPage === currentPage,
+        queued: preTranslate && visitingJob && Boolean(modelOccupied),
       }}
       onRefine={handleRefine}
       onStop={handleStopTranslation}
@@ -670,7 +698,11 @@ export default function App() {
           onDelete={() => setConfirmDelete(true)}
           languages={languages}
           targetLang={targetLang}
-          onLangChange={(lang) => { closeLookup(); setTargetLang(lang); }}
+          onLangChange={(lang) => {
+            closeLookup();
+            setQueuedHere(false);
+            setTargetLang(lang);
+          }}
           modelMenu={{ models, defaultModel, selectedModel, status: modelStatus, onSelect: setSelectedModel }}
           dark={dark}
           onToggleDark={() => setDark(!dark)}
@@ -788,6 +820,7 @@ export default function App() {
             selectedText={selectedText}
             onClearSelectedText={() => setSelectedText('')}
             onChat={handleChat}
+            onCancelChat={cancelChat}
             loading={chatLoading}
           />
         </div>
