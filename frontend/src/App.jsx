@@ -36,6 +36,9 @@ export default function App() {
 
   // ─── وضعیت سند و صفحات ──────────────────────────────────
   const [docId, setDocId] = useState(null);
+  // The open document's id, readable inside async code. A reply that arrives
+  // for another id (the document was deleted or replaced meanwhile) is ignored.
+  const docIdRef = useRef(null);
   const [docInfo, setDocInfo] = useState(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageData, setPageData] = useState(null);
@@ -99,15 +102,17 @@ export default function App() {
     setActionType(null);
     try {
       const data = await getPageContent(dId, page);
+      if (docIdRef.current !== dId) return;
       setPageData(data);
       if (data?.text) {
         pageTextsRef.current[page] = data.text;
       }
     } catch (err) {
+      if (docIdRef.current !== dId) return;
       setError('خطا در خواندن صفحه: ' + errorMessage(err));
       setPageData(null);
     } finally {
-      setPageLoading(false);
+      if (docIdRef.current === dId) setPageLoading(false);
     }
   }, []);
 
@@ -121,6 +126,7 @@ export default function App() {
     try {
       setPageLoading(true);
       const info = await uploadFile(file);
+      docIdRef.current = info.document_id;
       setDocId(info.document_id);
       setDocInfo(info);
       setCurrentPage(1);
@@ -141,9 +147,11 @@ export default function App() {
       `«${docInfo?.filename}» از سرور پاک شود؟\nفایل آپلودشده و ترجمه‌های این جلسه از بین می‌روند.`
     );
     if (!ok) return;
-    abortControllerRef.current?.abort();
     try {
       await deleteDocument(docId);
+      // only now: a delete that failed (409) leaves the translation running
+      abortControllerRef.current?.abort();
+      docIdRef.current = null;
       setDocId(null);
       setDocInfo(null);
       setPageData(null);
@@ -164,6 +172,7 @@ export default function App() {
 
   // دریافت کانتکست انتهای صفحه قبل و ابتدای صفحه بعد
   const getBoundaryContext = async () => {
+    const dId = docId;
     let prevContext = '';
     let nextContext = '';
 
@@ -174,7 +183,7 @@ export default function App() {
         try {
           const prevData = await getPageContent(docId, currentPage - 1, true);
           prevText = prevData?.text || '';
-          pageTextsRef.current[currentPage - 1] = prevText;
+          if (docIdRef.current === dId) pageTextsRef.current[currentPage - 1] = prevText;
         } catch {}
       }
       if (prevText) {
@@ -189,7 +198,7 @@ export default function App() {
         try {
           const nextData = await getPageContent(docId, currentPage + 1, true);
           nextText = nextData?.text || '';
-          pageTextsRef.current[currentPage + 1] = nextText;
+          if (docIdRef.current === dId) pageTextsRef.current[currentPage + 1] = nextText;
         } catch {}
       }
       if (nextText) {
