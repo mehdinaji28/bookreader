@@ -226,7 +226,10 @@ export default function App() {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
-    abortControllerRef.current = new AbortController();
+    // this run's own controller: the ref may be cleared (Stop) or replaced
+    // (a refine started after Stop) while this run is still awaiting
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     setTranslateLoading(true);
     setActionType('translate');
@@ -241,6 +244,7 @@ export default function App() {
 
     try {
       const { prevContext, nextContext } = await getBoundaryContext();
+      if (controller.signal.aborted) return; // Stop was pressed meanwhile
 
       await streamTranslateText({
         text: pageData.text,
@@ -248,7 +252,7 @@ export default function App() {
         model: selectedModel,
         prevContext,
         nextContext,
-        signal: abortControllerRef.current.signal,
+        signal: controller.signal,
         onChunk: (accumulated) => {
           setTranslationsCache((prev) => ({
             ...prev,
@@ -267,9 +271,11 @@ export default function App() {
         setError('خطا در ترجمه: ' + errorMessage(err));
       }
     } finally {
-      setTranslateLoading(false);
-      setActionType(null);
-      abortControllerRef.current = null;
+      if (abortControllerRef.current === controller) {
+        setTranslateLoading(false);
+        setActionType(null);
+        abortControllerRef.current = null;
+      }
     }
   };
 
