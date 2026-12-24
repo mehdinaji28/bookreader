@@ -1,5 +1,111 @@
+import pytest
+
 from pdf_fixtures import make_pdf
 from services import pdf_service
+
+
+def test_preserves_paragraph_after_list(tmp_path):
+    text = clean(tmp_path, "1. First\n2. Second\nA new paragraph.")
+    assert text == "1. First\n2. Second\n\nA new paragraph."
+
+
+def test_joins_indented_list_continuation(tmp_path):
+    text = clean(tmp_path, "1. First\n    continues here.\n2. Second")
+    assert text == "1. First continues here.\n2. Second"
+
+
+def test_list_continuation_by_position(tmp_path):
+    path = make_pdf(tmp_path, [[
+        (40, 100, "- First"), (56, 114, "continued"), (40, 128, "- Second"),
+        (40, 142, "new paragraph"), (40, 156, "continues."),
+    ]])
+    assert pdf_service.read_structure(path, 1).clean_text == (
+        "- First continued\n- Second\n\nnew paragraph continues."
+    )
+
+
+@pytest.mark.parametrize("end_y,start_y,start_x", [
+    (100, 680, 40), (100, 100, 40), (710, 680, 40), (710, 100, 260),
+])
+def test_does_not_link_distant_captions(tmp_path, end_y, start_y, start_x):
+    path = make_pdf(tmp_path, [
+        [(40, end_y, "This is an isolated caption")],
+        [(start_x, start_y, "another isolated caption")],
+    ])
+    a, b = [pdf_service.read_structure(path, n) for n in (1, 2)]
+    assert a.continues_to_next is None
+    assert b.continues_from_previous is None
+
+
+def test_detects_long_heading_on_sparse_page(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "A large chapter title", 24, "helv"),
+                                 (40, 125, "Body.")])
+    assert [b.kind for b in blocks] == ["heading", "body"]
+
+
+def test_small_footnote_does_not_turn_body_into_heading(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "A normal opening sentence."),
+                                 (40, 750, "Note", 8, "helv")])
+    assert blocks[0].kind == "body"
+
+
+@pytest.mark.parametrize("word", ["COVID-19", "10-20", "X-Ray"])
+def test_preserves_hyphen_before_digits_and_capitals(tmp_path, word):
+    left, right = word.split("-")
+    left += "-"
+    pages = linked(tmp_path, left, right)
+    assert clean(tmp_path, left + "\n" + right) == word
+    assert pdf_service.logical_paragraph(pages, 1, 0).text == word
+    assert [page.clean_text for page in pages] == [left, right]
+
+
+def test_preserves_spaced_dash_and_uppercase_page_start(tmp_path):
+    assert clean(tmp_path, "A phrase -\nAnother phrase") == "A phrase - Another phrase"
+    a, b = linked(tmp_path, "A phrase -", "Another phrase")
+    assert a.continues_to_next is None and b.continues_from_previous is None
+
+
+def test_preserves_proportional_font_code_block(tmp_path):
+    code = "def price(x):\n    if x:\n        return x\n    return 0"
+    text = clean(tmp_path, code + "\nThe next\nparagraph.")
+    assert text == code + "\n\nThe next paragraph."
+
+
+def test_code_indentation_survives_pdf_block_break(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "def f(x):"), (40, 122, "    return x")])
+    assert [b.kind for b in blocks] == ["code", "code"]
+    assert blocks[1].clean_text == "    return x"
+
+
+def test_preserves_sequential_column_between_label_and_folio(tmp_path):
+    path = make_pdf(tmp_path, [
+        [(40, 750, f"Sample {label}"), (300, 750, str(n + 50)), (540, 750, str(n))]
+        for n, label in enumerate("ABC", 1)
+    ])
+    profile = pdf_service.get_pdf_info(path)["profile"]
+    assert pdf_service.read_structure(path, 2, profile).clean_text.split() == ["Sample", "B", "52"]
+
+
+def test_preserves_table_values_beside_page_numbers(tmp_path):
+    values = ["542", "720", "381"]
+    path = make_pdf(tmp_path, [
+        [(40, 750, f"Group {label}"), (300, 750, value), (540, 750, str(n))]
+        for n, (label, value) in enumerate(zip("ABC", values), 1)
+    ])
+    profile = pdf_service.get_pdf_info(path)["profile"]
+    for n, (label, value) in enumerate(zip("ABC", values), 1):
+        page = pdf_service.read_structure(path, n, profile)
+        assert page.clean_text.split() == ["Group", label, value]
+
+
+def test_preserves_ambiguous_numbers_with_offset_pagination(tmp_path):
+    path = make_pdf(tmp_path, [
+        [(40, 770, str(value)), (530, 770, str(n + 50))]
+        for n, value in enumerate([51, 65, 92, 54], 1)
+    ])
+    profile = pdf_service.get_pdf_info(path)["profile"]
+    for n, value in enumerate([51, 65, 92, 54], 1):
+        assert pdf_service.read_structure(path, n, profile).clean_text == str(value)
 
 
 def book(tmp_path, count=6, alternating=False):
@@ -127,10 +233,14 @@ def test_cleanup_is_idempotent(tmp_path):
 
 def linked(tmp_path, *texts):
     pages = []
+    heights = []
     for i, text in enumerate(texts):
-        rows = [(40, 100 if i else 710, text)] if text else []
-        pages.append(rows)
-    path = make_pdf(tmp_path, pages)
+        # A one-line middle page must span both the top and bottom margins.
+        middle = 0 < i < len(texts) - 1
+        heights.append(26 if middle else 800)
+        baseline = 18 if middle else (100 if i else 710)
+        pages.append([(40, baseline, text)] if text else [])
+    path = make_pdf(tmp_path, pages, heights=heights)
     return [pdf_service.read_structure(path, i + 1) for i in range(len(pages))]
 
 
