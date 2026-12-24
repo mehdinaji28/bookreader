@@ -9,6 +9,8 @@ from .pdf_structure import PDFPage, PDFBlock
 Margin = tuple[str, int, int, str]
 Profile = frozenset[tuple[int, Margin]]
 NUMBER = re.compile(r"[-–— ]*(\d{1,9})[-–— ]*")
+LEADING_NUMBER = re.compile(r"^(\d+)(?:\s*[|–—-]\s+|\s{2,})")
+TRAILING_NUMBER = re.compile(r"(?:(?:^|\s)page\s+|\s+[|–—-]\s*|\s{2,})(\d+)$")
 
 
 def margin_key(line, page: PDFPage) -> Margin | None:
@@ -32,9 +34,13 @@ def margin_key(line, page: PDFPage) -> Margin | None:
         edge += "_number"
         text = f"column={column},offset={offset}"
     else:
-        # Don't mask numbers inside references or chapter titles.
-        text = re.sub(r"^\d+(?:\s*[|–—-]\s+|\s{2,})", "# ", text)
-        text = re.sub(r"(?:(?:^|\s)page\s+|\s+[|–—-]\s*|\s{2,})\d+$", " #", text)
+        # A changing field in a repeated label is only a possible folio
+        # when its offset from the physical page stays constant.
+        def folio(match):
+            return f" #{int(match[1]) - page.page_number} "
+
+        text = TRAILING_NUMBER.sub(folio, text)
+        text = LEADING_NUMBER.sub(folio, text)
         text = " ".join(text.split())
     return edge, round(bottom / height * 100), round(line.font_size), text
 
@@ -49,6 +55,12 @@ def _margin_keys(page):
                 rows.setdefault(key[1], []).append(line)
     # A value between other cells can be a sequential table column.
     for row in rows.values():
+        if len(row) > 1 and any(keys[line][0].endswith("_number") for line in row):
+            # A separate folio makes another number on this row ambiguous,
+            # even if a table happens to count up by one on every page.
+            for line in row:
+                if not keys[line][0].endswith("_number") and re.search(r"\d", line.text):
+                    keys.pop(line)
         if len(row) >= 3:
             for line in sorted(row, key=lambda cell: cell.bbox[0])[1:-1]:
                 keys.pop(line, None)
@@ -133,6 +145,55 @@ def _kind(line, size, cells, isolated):
     return "body"
 
 
+def _format_code(blocks):
+    """Reunite nearby code lines split into PDF blocks by horizontal shifts."""
+    result = []
+    for block in blocks:
+        if block.kind == "code" and result and result[-1].kind == "code":
+            last, first = result[-1].lines[-1], block.lines[0]
+            distance = first.bbox[3] - last.bbox[3]
+            if .5 * last.font_size <= distance <= 1.65 * last.font_size:
+                result[-1].lines.extend(block.lines)
+                continue
+        result.append(block)
+
+    for block in result:
+        if block.kind != "code":
+            continue
+        # Cluster near-identical starts to tolerate PDF rounding errors.
+        levels = {}
+        start = None
+        level = -1
+        for line in sorted(block.lines, key=lambda row: row.bbox[0]):
+            x = line.bbox[0]
+            if start is None or x - start > .4 * line.font_size:
+                start = x
+                level += 1
+            levels[x] = level
+        block.clean_text = "\n".join(
+            line.text if line.text[:1].isspace() else "    " * levels[line.bbox[0]] + line.text
+            for line in block.lines
+        )
+    return result
+
+
+def _opening_title(lines, height):
+    """Compare the full opening run with the next nearby font size."""
+    first = previous = lines[0]
+    for index, line in enumerate(lines[1:], 1):
+        distance = line.bbox[3] - previous.bbox[3]
+        if previous.bbox[1] >= .5 * height or not 0 < distance <= .25 * height:
+            break
+        if abs(first.font_size - line.font_size) <= .5:
+            previous = line
+            continue
+        if (distance >= line.font_size and first.font_size >= 1.5 * line.font_size
+                and not previous.text.rstrip().endswith((".", "!", "?"))):
+            return set(lines[:index])
+        break
+    return set()
+
+
 def classify(page: PDFPage) -> None:
     lines = [line for block in page.blocks if block.kind == "body" for line in block.lines]
     if not lines:
@@ -141,16 +202,7 @@ def classify(page: PDFPage) -> None:
     for line in lines:
         sizes[round(line.font_size, 1)] += len(line.text.strip())
     size = sizes.most_common(1)[0][0]
-    # A long opening title can outweigh the whole body on a sparse page.
-    # Compare against nearby text, excluding small notes at the bottom.
-    if len(lines) >= 2:
-        first, following = lines[:2]
-        distance = following.bbox[3] - first.bbox[3]
-        if (first.bbox[1] < .5 * page.height
-                and following.font_size <= distance <= .25 * page.height
-                and first.font_size >= 1.5 * following.font_size
-                and not first.text.rstrip().endswith((".", "!", "?"))):
-            size = min(size, following.font_size)
+    title = _opening_title(lines, page.height)
     cells = _aligned_cells(lines)
     code = set(_code_lines(lines))
     result = []
@@ -161,11 +213,12 @@ def classify(page: PDFPage) -> None:
         def category(line):
             if line in code:
                 return "code"
-            return _kind(line, size, cells, len(block.lines) == 1)
+            kind = _kind(line, size, cells, len(block.lines) == 1)
+            return "heading" if kind == "body" and line in title else kind
 
         for kind, group in groupby(block.lines, category):
             result.append(PDFBlock(list(group), kind))
-    page.blocks = result
+    page.blocks = _format_code(result)
 
 
 LIST_ITEM = re.compile(r"^(?:[-*•▪–]|\(?\d+[.)]|[a-zA-Z][.)])\s+")
@@ -179,6 +232,13 @@ FRAGMENT = re.compile(
 
 def _hyphenated(left: str, right: str) -> bool:
     return left.endswith("-") and left[-2:-1].isalnum() and right[:1].isalnum()
+
+
+def _starts_item(previous: str, text: str) -> bool:
+    # "19. The ..." can finish "COVID-" rather than start item 19.
+    if _hyphenated(previous, text) and re.match(r"^\d+\.\s", text):
+        return False
+    return bool(LIST_ITEM.match(text))
 
 
 def join_text(left: str, right: str) -> str:
@@ -195,15 +255,22 @@ def join_text(left: str, right: str) -> str:
     return left + " " + right
 
 
+def _text_start(line):
+    # The line box includes literal whitespace. Approximate a proportional
+    # space as a quarter em when comparing it with positioned text.
+    prefix = line.text[:len(line.text) - len(line.text.lstrip())]
+    return line.bbox[0] + len(prefix.expandtabs(4)) * line.font_size * .25
+
+
 def _continues_list(marker, previous, line, item):
     # PDF writers can encode hanging indentation with spaces, coordinates
     # or a separate text block. Always measure from the last list marker.
     size = marker.font_size
-    indent = line.bbox[0] - marker.bbox[0]
+    indent = _text_start(line) - _text_start(marker)
     gap = line.bbox[1] - previous.bbox[3]
     if not (-size < gap <= .45 * size and -.5 * size <= indent <= 5 * size):
         return False
-    return item or indent > .4 * size or line.text[:1].isspace()
+    return item or indent > .4 * size
 
 
 def clean_body(page: PDFPage) -> None:
@@ -221,7 +288,7 @@ def clean_body(page: PDFPage) -> None:
         for line in block.lines:
             text = re.sub(r"[ \t]+", " ", line.text.strip())
             previous = current.lines[-1] if current else None
-            item = bool(LIST_ITEM.match(text))
+            item = _starts_item(previous.text.rstrip() if previous else "", text)
             if marker:
                 new_block = not _continues_list(marker, previous, line, item)
             else:
@@ -265,7 +332,7 @@ def link(left: PDFPage, right: PDFPage) -> None:
     sentence = start[0].islower() and (end[-1].isalpha() or end[-1] in ",;\u00ad")
     if not (sentence or _hyphenated(end, start)):
         return
-    if LIST_ITEM.match(start) or LIST_ITEM.match(end):
+    if _starts_item(end, start) or LIST_ITEM.match(end):
         return
     left.continues_to_next = (right.page_number, j)
     right.continues_from_previous = (left.page_number, i)

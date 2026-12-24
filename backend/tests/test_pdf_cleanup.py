@@ -4,6 +4,112 @@ from pdf_fixtures import make_pdf
 from services import pdf_service
 
 
+def test_preserves_sequential_inline_totals_beside_folios(tmp_path):
+    path = make_pdf(tmp_path, [
+        [(40, 750, f"Total    {n + 50}"), (540, 750, str(n))]
+        for n in range(1, 4)
+    ])
+    assert pdf_service.get_pdf_page_text(path, 2) == "Total    52"
+
+
+@pytest.mark.parametrize("spaces", [4, 2])
+def test_preserves_paragraph_after_indented_list(tmp_path, spaces):
+    text = "    1. First\n    2. Second\n" + " " * spaces + "A new paragraph."
+    assert clean(tmp_path, text) == "1. First\n2. Second\n\nA new paragraph."
+
+
+def test_indented_list_uses_relative_spacing(tmp_path):
+    text = "    1. First\n        continued\n    2. Second\n    New paragraph."
+    assert clean(tmp_path, text) == "1. First continued\n2. Second\n\nNew paragraph."
+
+
+def test_indented_list_uses_relative_coordinates(tmp_path):
+    path = make_pdf(tmp_path, [[
+        (60, 100, "1. First"), (78, 114, "continued"), (60, 128, "2. Second"),
+        (60, 142, "New paragraph."),
+    ]])
+    assert pdf_service.read_structure(path, 1).clean_text == (
+        "1. First continued\n2. Second\n\nNew paragraph."
+    )
+
+
+@pytest.mark.parametrize("title", [
+    ["A large chapter title", "on two lines"],
+    ["A chapter", "title spanning", "three lines"],
+])
+def test_detects_multiline_heading_on_sparse_page(tmp_path, title):
+    rows = [(40, 100 + i * 26, text, 24, "helv") for i, text in enumerate(title)]
+    blocks = classify(tmp_path, rows + [(40, 115 + len(title) * 26, "Body.")])
+    assert [(line.text, block.kind) for block in blocks for line in block.lines] == [
+        *((text, "heading") for text in title), ("Body.", "body")
+    ]
+
+
+def test_wrapped_body_and_distant_footnote_stay_body(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "A long opening"), (40, 116, "paragraph"),
+                                 (40, 750, "Note", 8, "helv")])
+    assert blocks[0].kind == "body"
+    assert blocks[0].clean_text == "A long opening paragraph"
+
+
+def test_joins_hyphenated_number_before_sentence_period(tmp_path):
+    left, right = "Patients had COVID-", "19. The study continued."
+    expected = "Patients had COVID-19. The study continued."
+    assert clean(tmp_path, left + "\n" + right) == expected
+    pages = linked(tmp_path, left, right)
+    assert pdf_service.logical_paragraph(pages, 1, 0).text == expected
+    assert [p.clean_text for p in pages] == [left, right]
+
+
+@pytest.mark.parametrize("left", ["The previous study ended.", "Other results -"])
+def test_keeps_real_numbered_item_separate(tmp_path, left):
+    right = "19. The study continued."
+    assert clean(tmp_path, left + "\n" + right) == left + "\n\n" + right
+    a, b = linked(tmp_path, left, right)
+    assert a.continues_to_next is None and b.continues_from_previous is None
+
+
+@pytest.mark.parametrize("padding", [0, 4])
+def test_reconstructs_code_indentation_from_coordinates(tmp_path, padding):
+    rows = [(40, 100, "def price(x):"), (60, 116, " " * padding + "if x:"),
+            (80, 132, " " * (2 * padding) + "return x"),
+            (60, 148, " " * padding + "return 0"), (40, 180, "Explanation.")]
+    page = pdf_service.read_structure(make_pdf(tmp_path, [rows]), 1)
+    assert page.clean_text == (
+        "def price(x):\n    if x:\n        return x\n    return 0\n\nExplanation."
+    )
+    assert page.blocks[0].lines[0].text == "def price(x):"
+    assert " " * padding + "if x:" in page.raw_text.splitlines()
+
+
+def test_coordinate_indentation_resets_between_examples(tmp_path):
+    path = make_pdf(tmp_path, [[(40, 100, "def f():"), (60, 116, "return 1"),
+                               (60, 200, "def g():"), (80, 216, "return 2")]])
+    assert pdf_service.read_structure(path, 1).clean_text == (
+        "def f():\n    return 1\n\ndef g():\n    return 2"
+    )
+
+
+def test_preserves_inline_totals_beside_page_numbers(tmp_path):
+    values = [542, 720, 381]
+    path = make_pdf(tmp_path, [
+        [(40, 750, f"Total    {value}"), (540, 750, str(n)), (260, 780, f"Page {n}")]
+        for n, value in enumerate(values, 1)
+    ])
+    profile = pdf_service.get_pdf_info(path)["profile"]
+    for n, value in enumerate(values, 1):
+        page = pdf_service.read_structure(path, n, profile)
+        assert page.clean_text == f"Total    {value}"
+
+
+def test_preserves_prefix_values_and_removes_offset_folios(tmp_path):
+    path = make_pdf(tmp_path, [
+        [(40, 35, f"{value} | Samples"), (40, 770, f"Book | {n + 10}")]
+        for n, value in enumerate([542, 720, 381], 1)
+    ])
+    assert pdf_service.get_pdf_page_text(path, 2) == "720 | Samples"
+
+
 def test_preserves_paragraph_after_list(tmp_path):
     text = clean(tmp_path, "1. First\n2. Second\nA new paragraph.")
     assert text == "1. First\n2. Second\n\nA new paragraph."
