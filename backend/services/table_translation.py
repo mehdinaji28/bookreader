@@ -18,7 +18,9 @@ def _unique(pairs):
 
 
 def _normalize(number):
-    return "".join(number.translate(_DIGITS).split())
+    compact = "".join(number.translate(_DIGITS).split())
+    # Compare .5 and 0.5 equally, without changing the saved source spelling.
+    return re.sub(r"^([+-]?)\.", r"\g<1>0.", compact)
 
 
 class CellError(ollama.OllamaError):

@@ -12,10 +12,13 @@ Grid = tuple[tuple[str, ...], ...]
 _UNIT = (
     r"(?:[kKMGTPE]?i?[Bb](?:/s|ps)?|[kMGT]?Hz|[kKmMbBtT]|°[CF]|"
     r"[kcmnµμu]?m[²³]?|[kmnµμu]?g|[mµμu]?[Ll]|[mnµμu]?s|min|h|"
-    r"[kMGmµμ]?(?:W|Wh|V|A|Ah|J|Pa)|mol|lb|oz|ft|mph)"
+    r"[kMGmµμ]?(?:W|Wh|V|A|Ah|J|Pa)|mol|lb|oz|ft|mph|"
+    # Parts per million/billion/trillion/quadrillion and revolutions per minute/second.
+    r"(?i:pp[mbtq]|rp[ms]))"
 )
 QUANTITY = re.compile(
-    rf"[+−-]?\d+(?:[.,٫٬]\d+)*(?:[ \t\u00a0]*(?:[%٪]|{_UNIT}(?:/{_UNIT})?(?![A-Za-z²³])))?"
+    r"[+−-]?(?:\d+(?:[.,٫٬]\d+)*|[.٫]\d+)"
+    rf"(?:[ \t\u00a0]*(?:[%٪]|{_UNIT}(?:/{_UNIT})?(?![A-Za-z²³])))?"
 )
 
 

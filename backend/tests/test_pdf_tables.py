@@ -221,11 +221,24 @@ def test_equivalent_number_formats_keep_original(localized):
     ("5 mg", "5 kg"), ("Storage 32 GB", "حافظه 32 MB"),
     ("Speed 100 km/h", "سرعت 100"), ("Storage 32 GB", "32 GB"),
     ("Values 5 mg and 10 kg", "مقادیر ۵ kg و ۱۰ mg"),
+    ("Rate 10 ppm", "نرخ ۱۰ rpm"),
+    ("Rate 10 ppm", "نرخ ۱۰"),
+    ("Rates 10 ppm and 20 rpm", "نرخ‌ها ۱۰ rpm و ۲۰ ppm"),
 ])
 def test_reject_changed_units(source, result):
     from services.table_translation import validate_cells, CellError
     with pytest.raises(CellError):
         validate_cells(json.dumps({"r0c0": result}), {"r0c0": source})
+
+
+def test_rate_units_are_local_but_ordinary_words_can_be_translated():
+    from services.paragraphs import text_cells
+    from services.table_translation import validate_cells
+    grid = [["10 ppm", "20rpm", "10 ppb", "20 RPM", "Rate 10 ppm", "10 samples"]]
+    source = dict(text_cells(grid))
+    assert source == {"r0c4": "Rate 10 ppm", "r0c5": "10 samples"}
+    raw = json.dumps({"r0c4": "نرخ ۱۰ ppm", "r0c5": "۱۰ نمونه"})
+    assert validate_cells(raw, source) == {"r0c4": "نرخ 10 ppm", "r0c5": "10 نمونه"}
 
 
 def test_units_stay_local_and_allow_localized_digits():
@@ -236,6 +249,60 @@ def test_units_stay_local_and_allow_localized_digits():
     assert source == {"r0c3": grid[0][-1]}
     raw = json.dumps({"r0c3": "حافظه ۳۲GB در ۵۰٪"})
     assert validate_cells(raw, source) == {"r0c3": "حافظه 32 GB در 50%"}
+
+
+@pytest.mark.parametrize("localized", ["−٫۵٪", "-۰٫۵٪"])
+def test_leading_decimal_preserves_sign_and_sentence_period(localized):
+    from services.table_translation import validate_cells, CellError
+    source = {"r0c0": "Growth -.5%."}
+    raw = json.dumps({"r0c0": f"رشد {localized}."})
+    assert validate_cells(raw, source) == {"r0c0": "رشد -.5%."}
+    for wrong in ("5%", "-5%", ".5%"):
+        with pytest.raises(CellError):
+            validate_cells(json.dumps({"r0c0": "رشد " + wrong}), source)
+
+
+@pytest.mark.parametrize("label,quantity,translated,wrong", [
+    ("Growth", ".5%", "رشد", "5%"),
+    ("Dose", ".5 mg", "مقدار", "5 mg"),
+    ("Rate", "10 ppm", "نرخ", "10 rpm"),
+    ("Rate", "10 ppm", "نرخ", "10"),
+    ("Rates", "10 ppm / 20 rpm", "نرخ‌ها", "10 rpm / 20 ppm"),
+])
+def test_quantity_repair_preserves_versions_and_progress(
+        client, tmp_path, monkeypatch, label, quantity, translated, wrong):
+    from services import ollama_service
+    path = make_pdf(tmp_path, [[(40, 100, "Item"), (240, 100, "Count"),
+                               (40, 122, f"{label} {quantity}"), (240, 122, "12")]])
+    key, doc = upload(client, path)
+    url = f"/api/document/{key}"
+    calls = []
+
+    async def resolve(model):
+        return "selected"
+
+    async def generate(text, language, model, *, usage, background, table_keys):
+        calls.append(json.loads(text))
+        usage.finish({"done_reason": "stop"})
+        if "r1c0" in table_keys:
+            yield json.dumps({"r0c0": "مورد", "r0c1": "تعداد", "r1c0": f"{translated} {wrong}"})
+        else:
+            yield json.dumps({"r1c0s0": repair})
+
+    monkeypatch.setattr(ollama_service, "_resolve_model", resolve)
+    monkeypatch.setattr(ollama_service, "stream_translate", generate)
+    for repair, status, count in [("---", "error", 0), (translated, "done", 1),
+                                  (f"{translated} {wrong}", "error", 1)]:
+        calls.clear()
+        events = stream(client, url, page=1, action="restart")
+        assert events[-1]["type"] == status
+        assert len(calls) == 2 and calls[1] == {"r1c0s0": label}
+        cells = rows(client, url)[0]["translated_cells"]
+        if count:
+            assert cells[1][0] == f"{translated} {quantity}"
+        else:
+            assert cells is None
+        assert translation_progress(doc["paragraph_index"], doc["translations"], "fa")[:2] == (count, 1)
 
 
 @pytest.mark.parametrize("quantity,wrong", [("12", "13"), ("32 GB", "32 MB")])
