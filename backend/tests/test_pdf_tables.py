@@ -7,7 +7,7 @@ from pdf_fixtures import make_pdf
 from services.paragraph_prompt import select_context
 from services.progress import translation_progress
 from test_paragraphs import upload
-from test_paragraph_api import fake, rows, stream
+from test_paragraph_api import fake, rows, stream, page_revisions
 
 
 def grid(tmp_path, *, ruled=True, merged=False, multiline=False):
@@ -173,7 +173,8 @@ def test_page_translation_retains_quantities_and_previous_table(client, tmp_path
     assert row["translated_cells"] == [["مدل", "اندازه", "دقت"], ["کوچک", "7B", "92%"]]
     assert row["cells"][1][0] == "Small"
     fake(mock_ollama, {"response": "{}", "done": True})
-    assert stream(client, url, page=1, action="restart")[-1]["type"] == "error"
+    assert stream(client, url, page=1, action="restart",
+                  expected_revisions=page_revisions(client, url))[-1]["type"] == "error"
     assert rows(client, url)[0]["translated_cells"] == row["translated_cells"]
 
 
@@ -294,7 +295,7 @@ def test_quantity_repair_preserves_versions_and_progress(
     for repair, status, count in [("---", "error", 0), (translated, "done", 1),
                                   (f"{translated} {wrong}", "error", 1)]:
         calls.clear()
-        events = stream(client, url, page=1, action="restart")
+        events = stream(client, url, page=1, action="restart", expected_revisions=page_revisions(client, url))
         assert events[-1]["type"] == status
         assert len(calls) == 2 and calls[1] == {"r1c0s0": label}
         cells = rows(client, url)[0]["translated_cells"]

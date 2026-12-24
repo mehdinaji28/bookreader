@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 os.environ["TRANSLATE_TESTING"] = "1"
 import main
+from db.translations import SQLiteRepository
+from services.translation_repository import TranslationKey, Version
 
 calls = []
 delete_errors = [404, 409]
@@ -113,6 +115,28 @@ def exercise(ws, url, path):
     js("document.querySelectorAll('[data-pid]')[1].click()")
     check("document.body.innerText.includes('Synthetic translation.')")
     time.sleep(.5)
+    doc = next(iter(main.documents.values()))
+    for paragraph in doc["paragraph_index"].page(3):
+        doc["translations"].save(TranslationKey.for_paragraph(paragraph, "de"),
+                                 Version("Gespeichert."), expected=0)
+    js("document.querySelector('[role=switch]').click()")
+    for language in ("de", "fa"):
+        js(f"""(() => {{
+          const select = document.getElementById('target-lang');
+          select.value = '{language}';
+          select.dispatchEvent(new Event('change', {{bubbles:true}}));
+        }})()""")
+        check(f"document.getElementById('target-lang').value === '{language}'")
+        expected = "Gespeichert." if language == "de" else "Synthetic translation."
+        check(f"document.body.innerText.includes('{expected}')")
+        check("document.querySelectorAll('[data-pid]').length === 2")
+        time.sleep(.5)
+        assert js("document.querySelector('.pair.active')?.dataset.pid") == pid, language
+        doc = next(iter(main.documents.values()))
+        position = doc["storage"].position(doc["document_fingerprint"])
+        assert (position["last_page"], position["last_paragraph"]) == (3, pid)
+        assert len(calls) == 1
+    print("language change preserves selection without generation OK", flush=True)
     path = path.rename(path.with_name("renamed.pdf"))
     for _ in range(2):
         upload()
@@ -138,6 +162,28 @@ def exercise(ws, url, path):
     js("document.querySelector('button[aria-label=فرستادن]').click()")
     check("document.querySelector('aside[aria-label*=گفتگو]')?.innerText.includes('Mock reply.')")
     print("session release, quick look and chat OK", flush=True)
+    # Change the saved entry in a second session while confirmation is open.
+    restart = "Array.from(document.querySelectorAll('.pair.active button')).find(b => b.innerText === 'از اول').click()"
+    confirm = "document.querySelector('[role=alertdialog] button').click()"
+    js(restart)
+    check("!!document.querySelector('[role=alertdialog]')")
+    doc = next(iter(main.documents.values()))
+    other = SQLiteRepository(doc["storage"])
+    key = TranslationKey.for_paragraph(doc["paragraph_index"].get(pid), "fa")
+    try:
+        other.save(key, Version("New manual edit.", "edited"), expected=other.read(key).revision)
+    finally:
+        other.close()
+    js(confirm)
+    check("document.body.innerText.includes('New manual edit.')")
+    check("document.body.innerText.includes('ترجمه تغییر کرده')")
+    assert len(calls) == 1
+    js(restart)
+    check("!!document.querySelector('[role=alertdialog]')")
+    js(confirm)
+    check("document.querySelector('.pair.active p')?.innerText.includes('Synthetic translation.')")
+    assert len(calls) == 2
+    print("stale confirmation blocked, fresh restart OK", flush=True)
     remove(False)
     for code in (404, 409):
         remove(True)
@@ -148,7 +194,7 @@ def exercise(ws, url, path):
     assert not list(main.UPLOAD_DIR.iterdir())
     upload()
     assert not js("document.body.innerText.includes('Synthetic translation.')")
-    assert len(calls) == 1
+    assert len(calls) == 2
     print("cancel, 404, 409, delete and fresh upload OK")
 
 

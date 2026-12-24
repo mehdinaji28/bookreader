@@ -69,15 +69,16 @@ class ParagraphTranslation:
                     kind=v.kind if v else None, model=v.model if v else None,
                     partial=e.partial, can_undo=e.previous is not None)
 
-    def rows(self, page, paragraphs, language, physical):
+    async def rows(self, page, paragraphs, language, physical):
         result = []
-        entries = self.repo.read_many([TranslationKey.for_paragraph(p, language) for p in paragraphs])
-        for p in paragraphs:
-            key = TranslationKey.for_paragraph(p, language)
+        keys = [TranslationKey.for_paragraph(p, language) for p in paragraphs]
+        entries = await run_in_threadpool(self.repo.read_many, keys)
+        for key, p in zip(keys, paragraphs, strict=True):
+            entry = await self.manager.recover_abandoned(key, entries[key])
             pieces = [physical[s.start:s.end] for s in p.sources if s.page == page]
             result.append(dict(paragraph_id=p.paragraph_id, source="\n\n".join(pieces),
                                pages=list(dict.fromkeys(s.page for s in p.sources)),
-                               block_kind=p.kind, **self.entry(key, entries[key])))
+                               block_kind=p.kind, **self.entry(key, entry)))
         return result
 
     async def _generate(self, p, key, req):
@@ -172,8 +173,11 @@ class ParagraphTranslation:
                     continue
                 key = job.key = TranslationKey.for_paragraph(p, req.target_lang)
                 entry = await run_in_threadpool(self.repo.read, key)
+                entry = await self.manager.recover_abandoned(key, entry)
                 if job.stopped:
                     break
+                if req.action == "restart" and req.expected_revisions.get(p.paragraph_id) != entry.revision:
+                    raise ValueError("ترجمه تغییر کرده است. نتیجهٔ تازه را بررسی و دوباره تأیید کنید.")
                 if req.background and (entry.current or entry.state in {"failed", "stopped"}):
                     continue
                 retry_single = (req.paragraph_id and req.action == "resume"
@@ -182,11 +186,12 @@ class ParagraphTranslation:
                     job.send("paragraph_done", entry=self.entry(key, entry))
                     continue
                 self.listeners[key].add(job)
-                job.send("start", entry=self.entry(key))
                 try:
+                    job.send("start", entry=self.entry(key, entry))
                     await self.manager.translate(
                         key, lambda: self._generate(p, key, req),
                         restart=req.action == "restart" or bool(retry_single and entry.current),
+                        expected=entry.revision if req.action == "restart" or retry_single else None,
                     )
                     if job.stopped:
                         break

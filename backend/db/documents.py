@@ -89,16 +89,25 @@ class DocumentStore:
             session.add_all(new_parts)
             page.indexed = True
 
-    def position(self, fingerprint):
+    def position(self, fingerprint, *, summary=False):
         with self.db.session() as session:
             structure = session.get(Structure, self.structure_id)
-            pages = session.scalars(select(Page.page).filter_by(
-                structure_id=self.structure_id, visited=True)).all()
-            page = structure.last_page if structure.last_page in pages else None
+            if not structure:
+                raise ValueError("سند حذف شده است.")
+            visited = select(Page.page).filter_by(structure_id=self.structure_id, visited=True)
+            page = structure.last_page
+            if page and not session.scalar(visited.where(Page.page == page)):
+                page = None
             pid = structure.last_paragraph_id
             if pid and not session.scalar(select(Piece.paragraph_id).filter_by(
                     structure_id=self.structure_id, page=page, paragraph_id=pid)):
                 pid = None
+            if summary:
+                count = session.scalar(select(func.count()).select_from(visited.subquery()))
+                total = structure.total_pages
+                return dict(last_page=page, last_paragraph_id=pid,
+                            reading_percent=100 * count / total if total else None)
+            pages = session.scalars(visited.order_by(Page.page)).all()
             return dict(fingerprint=fingerprint, pages=pages, last_page=page, last_paragraph=pid)
 
     def visit(self, page, pid):

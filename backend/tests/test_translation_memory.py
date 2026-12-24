@@ -8,7 +8,7 @@ from models.schemas import ParagraphRequest
 from services.translation_repository import TranslationKey, Version
 from test_document_storage import query
 from test_paragraphs import upload
-from test_paragraph_api import setup_book, fake, stream, rows
+from test_paragraph_api import setup_book, fake, stream, rows, page_revisions
 
 
 def pair(client, tmp_path):
@@ -78,11 +78,14 @@ def test_two_uploads_share_one_generation(client, tmp_path, monkeypatch):
             monkeypatch.setattr(service, "_generate", generate)
         first = asyncio.create_task(watch(a))
         await entered.wait()
+        active = b.repo.read(key)
+        assert active.state == "translating"
         second = asyncio.create_task(watch(b))
         while not b.jobs or not b.listeners.get(key) or not any(j in b.listeners[key] for j in b.jobs.values()):
             if second.done():
                 pytest.fail("second request did not join")
             await asyncio.sleep(.001)
+        assert b.repo.read(key).revision == active.revision
         a.stop(next(iter(a.jobs.values())))
         gate.set()
         assert (await first)[-1] == "stopped"
@@ -99,10 +102,12 @@ def test_manual_edit_survives_failed_replacement(client, tmp_path, mock_ollama):
     repo.save(key, Version("manual", "edited"), expected=0)
     url = "/api/document/" + next(iter(main.documents))
     fake(mock_ollama, {"response": "bad", "done": True, "done_reason": "length"})
-    assert stream(client, url, paragraph_id=key.paragraph_id, action="restart")[-1]["type"] == "error"
+    assert stream(client, url, paragraph_id=key.paragraph_id, action="restart",
+                  expected_revisions=page_revisions(client, url))[-1]["type"] == "error"
     assert other["translations"].read(key).current.text == "manual"
     fake(mock_ollama, {"response": "good", "done": True})
-    assert stream(client, url, paragraph_id=key.paragraph_id, action="restart")[-1]["type"] == "done"
+    assert stream(client, url, paragraph_id=key.paragraph_id, action="restart",
+                  expected_revisions=page_revisions(client, url))[-1]["type"] == "done"
     assert query("select text from translations") == [("good",)]
 
 

@@ -20,14 +20,14 @@ def translation_progress(index, versions, language):
 class ReadingProgress:
     def __init__(self, index, state=None):
         self.index = index
-        self.pages = set()
-        self.last_page = self.last_paragraph = None
+        self._pages = set()
+        self._last_page = self._last_paragraph = None
         if state:
             if state["fingerprint"] != index.fingerprint:
                 raise ValueError("Reading position belongs to another document")
-            self.pages.update(state["pages"])
-            self.last_page = state["last_page"]
-            self.last_paragraph = state["last_paragraph"]
+            self._pages.update(state["pages"])
+            self._last_page = state["last_page"]
+            self._last_paragraph = state["last_paragraph"]
 
     def visit(self, page, paragraph_id=None):
         if not 1 <= page <= self.index.total_pages:
@@ -36,13 +36,38 @@ class ReadingProgress:
             raise ValueError("Paragraph not on page")
         if self.index.storage:
             self.index.storage.visit(page, paragraph_id)
-        self.pages.add(page)
-        self.last_page, self.last_paragraph = page, paragraph_id
+            return
+        self._pages.add(page)
+        self._last_page, self._last_paragraph = page, paragraph_id
+
+    def summary(self):
+        """One consistent read across all readers of the same extraction."""
+        if self.index.storage:
+            return self.index.storage.position(self.index.fingerprint, summary=True)
+        total = self.index.total_pages
+        return dict(last_page=self._last_page, last_paragraph_id=self._last_paragraph,
+                    reading_percent=100 * len(self._pages) / total if total else None)
+
+    @property
+    def pages(self):
+        if self.index.storage:
+            return set(self.snapshot()["pages"])
+        return self._pages
+
+    @property
+    def last_page(self):
+        return self.summary()["last_page"]
+
+    @property
+    def last_paragraph(self):
+        return self.summary()["last_paragraph_id"]
 
     @property
     def percent(self):
-        return 100 * len(self.pages) / self.index.total_pages if self.index.total_pages else None
+        return self.summary()["reading_percent"]
 
     def snapshot(self):
-        return {"fingerprint": self.index.fingerprint, "pages": sorted(self.pages),
-                "last_page": self.last_page, "last_paragraph": self.last_paragraph}
+        if self.index.storage:
+            return self.index.storage.position(self.index.fingerprint)
+        return {"fingerprint": self.index.fingerprint, "pages": sorted(self._pages),
+                "last_page": self._last_page, "last_paragraph": self._last_paragraph}

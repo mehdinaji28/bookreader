@@ -151,8 +151,8 @@ async def upload_document(file: UploadFile = File(...)):
             save_path.unlink(missing_ok=True)
             raise
         repository = SQLiteRepository(storage)
-        position = await run_in_threadpool(storage.position, saved)
-        reader = ReadingProgress(index, position)
+        reader = ReadingProgress(index)
+        position = await run_in_threadpool(reader.summary)
         shared = next((doc["translation_manager"].group for doc in documents.values()
                        if doc["storage"] == storage), None)
         manager = TranslationManager(repository, shared)
@@ -174,8 +174,7 @@ async def upload_document(file: UploadFile = File(...)):
     return DocumentInfo(
         document_id=doc_id,
         filename=file.filename,
-        last_page=reader.last_page,
-        last_paragraph_id=reader.last_paragraph,
+        **position,
         total_pages=info["total_pages"],
         file_type=ext.lstrip("."),
     )
@@ -221,11 +220,11 @@ async def get_document_info(doc_id: str):
     if doc_id not in documents:
         raise HTTPException(404, "Document not found")
     doc = documents[doc_id]
+    position = await run_in_threadpool(doc["reader"].summary)
     return DocumentInfo(
         document_id=doc_id,
         filename=doc["filename"],
-        last_page=doc["reader"].last_page,
-        last_paragraph_id=doc["reader"].last_paragraph,
+        **position,
         total_pages=doc["total_pages"],
         file_type=doc["type"],
     )
@@ -335,7 +334,7 @@ async def paragraph_rows(doc_id: str, page_num: int, target_lang: str = "fa"):
         structure = await run_in_threadpool(
             pdf_service.read_structure, doc["path"], page_num, doc["profile"], doc["page_cache"]
         )
-        rows = await run_in_threadpool(service.rows, page_num, paragraphs, target_lang, structure.clean_text)
+        rows = await service.rows(page_num, paragraphs, target_lang, structure.clean_text)
         for row, paragraph in zip(rows, paragraphs, strict=True):
             if paragraph.kind == "table":
                 block = structure.blocks[paragraph.sources[0].block]
@@ -349,7 +348,7 @@ async def paragraph_rows(doc_id: str, page_num: int, target_lang: str = "fa"):
             ]
     else:
         physical = await run_in_threadpool(_read_page, doc, page_num, True)
-        rows = await run_in_threadpool(service.rows, page_num, paragraphs, target_lang, physical["text"])
+        rows = await service.rows(page_num, paragraphs, target_lang, physical["text"])
     return {"page": page_num, "rows": rows}
 
 
@@ -360,7 +359,7 @@ async def record_position(doc_id: str, position: ReadingPosition):
         await run_in_threadpool(reader.visit, position.page, position.paragraph_id)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    return {"last_page": reader.last_page, "last_paragraph": reader.last_paragraph}
+    return {"last_page": position.page, "last_paragraph": position.paragraph_id}
 
 
 @app.post("/api/document/{doc_id}/translate/stream")

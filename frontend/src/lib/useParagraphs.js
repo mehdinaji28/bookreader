@@ -12,6 +12,9 @@ export default function useParagraphs({ docId, language, page, totalPages, model
   const [reload, setReload] = useState(0);
   const current = useRef(null);
   const scheduled = useRef(new Set());
+  // A language remount can inherit enabled preloading and a fully cached page.
+  // Wait for navigation, an explicit toggle or newly completed work in that case.
+  const inheritedPreloadPage = useRef(preload ? page : null);
   const rows = snapshot?.page === page ? snapshot.rows : [];
   const targets = rows.filter(translatable);
   const count = targets.filter(r => r.text).length;
@@ -54,7 +57,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
     }
   }, [stop]);
 
-  const translate = useCallback(async (number, id, action = 'resume', background = false) => {
+  const translate = useCallback(async (number, id, action = 'resume', background = false, revisions) => {
     if (!background) await yieldBackground();
     if (current.current) return;
     const controller = new AbortController();
@@ -67,6 +70,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
       const result = await streamParagraphs(docId, {
         ...(id ? { paragraph_id: id } : { page: number }),
         target_lang: language, model, action, background,
+        expected_revisions: revisions,
       }, controller.signal, event => {
         if (controller.signal.aborted) return;
         work.job = event.job_id;
@@ -98,6 +102,10 @@ export default function useParagraphs({ docId, language, page, totalPages, model
       stop();
     }
     const next = page + 1;
+    if (!preload || page !== inheritedPreloadPage.current || (rows.length && !complete)) {
+      inheritedPreloadPage.current = null;
+    }
+    if (page === inheritedPreloadPage.current) return;
     if (!preload || paused || !complete || busy || next > totalPages || scheduled.current.has(next)) return;
     const controller = new AbortController();
     getParagraphs(docId, next, language, controller.signal).then(result => {
@@ -110,7 +118,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
       if (!controller.signal.aborted) setError(errorMessage(err));
     });
     return () => controller.abort();
-  }, [docId, language, page, totalPages, paused, complete, busy, preload, translate, stop]);
+  }, [docId, language, page, totalPages, paused, complete, rows.length, busy, preload, translate, stop]);
 
   const change = async (row, action, text) => {
     await yieldBackground();
@@ -142,5 +150,5 @@ export default function useParagraphs({ docId, language, page, totalPages, model
   return { rows, targets, count, complete, busy: away ? null : busy,
     prefetching: away ? busy.number : null, error, stop, change,
     ready: snapshot?.page === page, retry: () => { setError(''); refresh(); },
-    translate: (id, action) => translate(page, id, action) };
+    translate: (id, action, revisions) => translate(page, id, action, false, revisions) };
 }

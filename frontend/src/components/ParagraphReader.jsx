@@ -13,8 +13,10 @@ import './ParagraphReader.css';
 export default function ParagraphReader(props) {
   const [drafts, setDrafts] = useState({});
   const [preload, setPreload] = useState(false);
+  // The source selection belongs to the document, not the language-specific stream.
+  const [active, setActive] = useState(props.initialParagraph || '');
   return <Reader key={props.language} {...props} drafts={drafts} setDrafts={setDrafts}
-    preload={preload} setPreload={setPreload} />;
+    active={active} setActive={setActive} preload={preload} setPreload={setPreload} />;
 }
 
 function Reader({ ref, drafts, setDrafts, ...props }) {
@@ -22,7 +24,7 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
   const { preload, setPreload } = props;
   const { rows, targets, count, complete, busy, error, stop, change, prefetching,
     ready, retry, translate } = useParagraphs(props);
-  const [active, setActive] = useState(props.initialParagraph || '');
+  const { active, setActive } = props;
   const [replacement, setReplacement] = useState(null);
   const [notice, setNotice] = useState(null);
   const container = useRef(null);
@@ -147,8 +149,17 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
   }
 
   function restart(row) {
-    if (row.text) setReplacement(row.paragraph_id);
-    else translateParagraph(row.paragraph_id, 'restart');
+    // Keep the versions the reader saw, even if a refresh finishes during confirmation.
+    const revisions = Object.fromEntries((row ? [row] : targets).map(r => [r.paragraph_id, r.revision]));
+    const request = { id: row?.paragraph_id, page, revisions };
+    if (!row || row.text) setReplacement(request);
+    else confirmRestart(request);
+  }
+
+  function confirmRestart(request) {
+    if (request.page !== page) return;
+    if (request.id) setActive(request.id);
+    translate(request.id, 'restart', request.revisions);
   }
 
   function rowView(row, i) {
@@ -257,7 +268,7 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
         {complete && !editing && prose.length > 0 && <button disabled={!!busy} onClick={() => prose.forEach(r => updateDraft(r, r.text))}>ویرایش صفحه</button>}
         {complete && !editing && prose.some(r => r.kind !== 'edited') &&
           <button disabled={!!busy} title="بندهای ویرایش‌شده حفظ می‌شوند" onClick={refinePage}>روان‌سازی صفحه</button>}
-        {complete && !editing && <button disabled={!!busy} onClick={() => setReplacement('page')}>ترجمهٔ دوباره</button>}
+        {complete && !editing && <button disabled={!!busy} onClick={() => restart()}>ترجمهٔ دوباره</button>}
         {editing && <button disabled={!!busy || rows.some(r => draft(r) && !draft(r).value.trim())}
           onClick={async () => { for (const r of rows) if (draft(r) && !await save(r)) break; }}>ذخیرهٔ همه</button>}
         {busy ? <button className="primary" onClick={stop}><FiSquare/> توقف</button>
@@ -280,12 +291,11 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
       </div>
     </ReadingDialog>}
     <ConfirmDialog open={replacement !== null}
-      title={replacement === 'page' ? 'ترجمهٔ دوبارهٔ صفحه' : 'ترجمهٔ دوبارهٔ بند'}
+      title={replacement?.id ? 'ترجمهٔ دوبارهٔ بند' : 'ترجمهٔ دوبارهٔ صفحه'}
       body="ترجمهٔ تازه جای نسخهٔ فعلی و ویرایش‌های دستی را می‌گیرد. تغییر بند مشترک در هر دو صفحه دیده می‌شود."
       confirmLabel="ترجمهٔ دوباره" onCancel={() => setReplacement(null)}
       onConfirm={() => {
-        if (replacement === 'page') translate(null, 'restart');
-        else translateParagraph(replacement, 'restart');
+        confirmRestart(replacement);
         setReplacement(null);
       }} />
     {props.pageError && <div role="alert" className="bg-danger-soft text-danger rounded-lg px-3 py-2 text-sm">
