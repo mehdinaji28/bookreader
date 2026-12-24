@@ -1,0 +1,239 @@
+from pdf_fixtures import make_pdf
+from services import pdf_service
+
+
+def book(tmp_path, count=6, alternating=False):
+    pages = []
+    for n in range(1, count + 1):
+        header = "Even" if alternating and n % 2 == 0 else "Book"
+        pages.append([(40, 35, header), (40, 140, "Repeated body"),
+                      (40, 735, f"Note {n}: unique reference"),
+                      (40, 780, "Publisher"), (530, 780, str(n))])
+    path = make_pdf(tmp_path, pages)
+    profile = pdf_service.get_pdf_info(path)["profile"]
+    return pdf_service.read_structure(path, 1, profile)
+
+
+def test_removes_repeated_headers(tmp_path):
+    page = book(tmp_path)
+    assert "Book" in page.raw_text and "Book" not in page.clean_text
+
+
+def test_removes_repeated_footers(tmp_path):
+    assert "Publisher" not in book(tmp_path).clean_text
+
+
+def test_detects_changing_page_numbers(tmp_path):
+    assert "1" not in book(tmp_path).clean_text.splitlines()
+
+
+def test_handles_odd_even_headers(tmp_path):
+    assert "Book" not in book(tmp_path, alternating=True).clean_text
+
+
+def test_preserves_unique_footnotes(tmp_path):
+    assert "Note 1: unique reference" in book(tmp_path).clean_text
+
+
+def test_preserves_short_document_content(tmp_path):
+    page = book(tmp_path, 2)
+    assert "Book" in page.clean_text and "Publisher" in page.clean_text
+
+
+def test_preserves_repeated_body_text(tmp_path):
+    assert "Repeated body" in book(tmp_path).clean_text
+
+
+def classify(tmp_path, rows):
+    return pdf_service.read_structure(make_pdf(tmp_path, [rows]), 1).blocks
+
+
+def test_detects_large_heading(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "Chapter", 20, "hebo"), (40, 150, "Normal body text.")])
+    assert [b.kind for b in blocks] == ["heading", "body"]
+
+
+def test_preserves_heading_boundaries(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "Title", 18, "helv"), (40, 119, "Body text follows here.")])
+    assert blocks[0].kind == "heading" and blocks[0].clean_text == "Title"
+
+
+def test_bold_body_is_not_always_heading(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "A bold sentence.", 12, "hebo"), (40, 130, "More text.")])
+    assert blocks[0].kind == "body"
+
+
+def test_detects_code_block(tmp_path):
+    assert classify(tmp_path, [(40, 100, "x = 1", 12, "cour")])[0].kind == "code"
+
+
+def test_preserves_code_indentation(tmp_path):
+    block = classify(tmp_path, [(40, 100, "def f():\n    return 2", 12, "cour")])[0]
+    assert block.clean_text == "def f():\n    return 2"
+
+
+def test_protects_table_like_layout(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "Costs"), (310, 100, "Totals")])
+    assert all(b.kind == "protected" for b in blocks)
+
+
+def test_preserves_ambiguous_layout(tmp_path):
+    blocks = classify(tmp_path, [(40, 100, "E = mc^2"), (40, 140, "A    B    C")])
+    assert [b.kind for b in blocks] == ["protected", "protected"]
+
+
+def clean(tmp_path, text, font="helv"):
+    path = make_pdf(tmp_path, [[(40, 100, text, 12, font)]])
+    return pdf_service.read_structure(path, 1).clean_text
+
+
+def test_joins_wrapped_lines(tmp_path):
+    assert clean(tmp_path, "Large language\nmodels learn.") == "Large language models learn."
+
+
+def test_joins_high_confidence_split_words(tmp_path):
+    assert clean(tmp_path, "under-\nstanding transla-\ntion") == "understanding translation"
+
+
+def test_preserves_compound_hyphens(tmp_path):
+    assert clean(tmp_path, "well-\nknown state-of-the-\nart") == "well-known state-of-the-art"
+
+
+def test_preserves_ambiguous_hyphens(tmp_path):
+    assert clean(tmp_path, "re-\ncreation") == "re-creation"
+
+
+def test_preserves_paragraph_breaks(tmp_path):
+    assert clean(tmp_path, "First paragraph.\n\nSecond paragraph.") == "First paragraph.\n\nSecond paragraph."
+
+
+def test_preserves_list_items(tmp_path):
+    assert clean(tmp_path, "1. First\n2. Second") == "1. First\n2. Second"
+
+
+def test_preserves_code_lines(tmp_path):
+    assert clean(tmp_path, "def f():\n    return 2", "cour") == "def f():\n    return 2"
+
+
+def test_preserves_persian_zwnj():
+    from services import pdf_cleanup
+    assert pdf_cleanup.join_text("می‌خوانم", "و می‌نویسم") == "می‌خوانم و می‌نویسم"
+
+
+def test_cleanup_is_idempotent(tmp_path):
+    once = clean(tmp_path, "under-\nstanding the\nexample")
+    assert clean(tmp_path, once) == once == "understanding the example"
+
+
+def linked(tmp_path, *texts):
+    pages = []
+    for i, text in enumerate(texts):
+        rows = [(40, 100 if i else 710, text)] if text else []
+        pages.append(rows)
+    path = make_pdf(tmp_path, pages)
+    return [pdf_service.read_structure(path, i + 1) for i in range(len(pages))]
+
+
+def test_links_continued_paragraph(tmp_path):
+    a, b = linked(tmp_path, "A story about", "two people.")
+    assert a.continues_to_next == (2, 0)
+    assert b.continues_from_previous == (1, 0)
+
+
+def test_reconstructs_cross_page_word(tmp_path):
+    pages = linked(tmp_path, "An under-", "standing.")
+    assert pdf_service.logical_paragraph(pages, 1, 0).text == "An understanding."
+
+
+def test_preserves_physical_page_text(tmp_path):
+    a, b = linked(tmp_path, "A story about", "two people.")
+    assert pdf_service.logical_paragraph([b, a], 2, 0).text == "A story about two people."
+    assert [a.clean_text, b.clean_text] == ["A story about", "two people."]
+
+
+def test_does_not_link_new_heading(tmp_path):
+    a, b = linked(tmp_path, "open ending", "Chapter Two")
+    assert a.continues_to_next is None and b.continues_from_previous is None
+
+
+def test_does_not_link_across_empty_page(tmp_path):
+    a, b, c = linked(tmp_path, "open ending", "", "still open")
+    assert a.continues_to_next is None and c.continues_from_previous is None
+
+
+def test_handles_first_and_last_page(tmp_path):
+    a, b = linked(tmp_path, "A story.", "another story")
+    assert a.continues_from_previous is None and b.continues_to_next is None
+    assert a.continues_to_next is None
+
+
+def test_supports_multi_page_paragraph(tmp_path):
+    pages = linked(tmp_path, "This is", "a long", "story.")
+    paragraph = pdf_service.logical_paragraph(pages, 2, 0)
+    assert paragraph.sources == [(1, 0), (2, 0), (3, 0)]
+    assert paragraph.text == "This is a long story."
+
+
+def test_no_duplicate_logical_content(tmp_path):
+    pages = linked(tmp_path, "One", "two", "three.")
+    assert pdf_service.logical_paragraph(pages, 3, 0).text == "One two three."
+
+
+def test_preserves_numbered_titles_and_references(tmp_path):
+    path = make_pdf(tmp_path, [
+        [(30, 40, f"Chapter {i}"), (30, 740, f"See reference {i}"),
+         (30, 780, f"Page {i}")] for i in range(1, 5)
+    ])
+    page = pdf_service.read_structure(path, 2, pdf_service.get_pdf_info(path)["profile"])
+    assert page.clean_text == "Chapter 2\n\nSee reference 2"
+
+
+def test_only_margins_is_not_a_scan(tmp_path):
+    path = make_pdf(tmp_path, [[(30, 30, "Book")]] * 3)
+    page = pdf_service.read_structure(path, 1, pdf_service.get_pdf_info(path)["profile"])
+    assert page.has_text and page.clean_text == ""
+
+
+def test_profile_reads_at_most_twenty_pages(tmp_path, monkeypatch):
+    from services import pdf_structure
+
+    path = make_pdf(tmp_path, [[(30, 30, "Book")]] * 101)
+    seen = []
+    extract = pdf_structure.extract
+
+    def track(page):
+        seen.append(page.number)
+        return extract(page)
+
+    monkeypatch.setattr(pdf_structure, "extract", track)
+    pdf_service.get_pdf_info(path)
+    assert len(set(seen)) == len(seen) == 20
+    assert min(seen) == 0 and max(seen) == 100
+
+
+def test_cross_page_join_stops_at_indented_paragraph(tmp_path):
+    path = make_pdf(tmp_path, [
+        [(40, 710, "A story about")],
+        [(40, 100, "people."), (65, 116, "Another paragraph.")],
+    ])
+    pages = [pdf_service.read_structure(path, n) for n in (1, 2)]
+    assert pdf_service.logical_paragraph(pages, 1, 0).text == "A story about people."
+
+
+def test_hyphen_does_not_remove_compound_word(tmp_path):
+    assert clean(tmp_path, "middle-\nage") == "middle-age"
+
+
+def test_indented_lines_in_one_block_have_separate_sources():
+    from services import pdf_cleanup
+    from services.pdf_structure import PDFLine, PDFBlock, PDFPage
+
+    lines = [
+        PDFLine("people.", (40, 100, 100, 112), "Helvetica", 12, False, 2),
+        PDFLine("Another paragraph.", (65, 116, 200, 128), "Helvetica", 12, False, 2),
+    ]
+    block = PDFBlock(lines)
+    page = PDFPage(2, 600, 800, [block], block.raw_text)
+    pdf_cleanup.classify(page)
+    pdf_cleanup.clean_body(page)
+    assert [b.clean_text for b in page.blocks] == ["people.", "Another paragraph."]

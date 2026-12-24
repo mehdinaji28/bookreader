@@ -1,0 +1,91 @@
+"""Text geometry independent of the lifetime of the PyMuPDF document."""
+from dataclasses import dataclass, field
+
+import fitz
+
+Box = tuple[float, float, float, float]
+Source = tuple[int, int]  # 1-based page number, 0-based block index
+
+
+@dataclass
+class Paragraph:
+    text: str
+    sources: list[Source]
+
+
+@dataclass(frozen=True)
+class PDFLine:
+    text: str
+    bbox: Box
+    font_name: str
+    font_size: float
+    is_bold: bool
+    page_number: int
+    monospace: bool = False
+
+
+@dataclass
+class PDFBlock:
+    lines: list[PDFLine]
+    kind: str = "body"
+    clean_text: str = field(init=False)
+
+    def __post_init__(self):
+        self.clean_text = self.raw_text
+
+    @property
+    def raw_text(self):
+        return "\n".join(line.text for line in self.lines)
+
+    @property
+    def bbox(self) -> Box:
+        x0, y0, x1, y1 = zip(*(line.bbox for line in self.lines))
+        return min(x0), min(y0), max(x1), max(y1)
+
+
+@dataclass
+class PDFPage:
+    page_number: int
+    width: float
+    height: float
+    blocks: list[PDFBlock]
+    raw_text: str
+    continues_from_previous: Source | None = None
+    continues_to_next: Source | None = None
+
+    @property
+    def visible_indices(self):
+        return [i for i, block in enumerate(self.blocks) if block.clean_text]
+
+    @property
+    def has_text(self):
+        return bool(self.raw_text.strip())
+
+    @property
+    def clean_text(self):
+        return "\n\n".join(b.clean_text for b in self.blocks if b.clean_text)
+
+
+def extract(page: fitz.Page) -> PDFPage:
+    flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+    text_page = page.get_textpage(flags=flags)
+    data = text_page.extractDICT()
+    number = page.number + 1
+    blocks = []
+    for block in data["blocks"]:
+        lines = []
+        for row in block.get("lines", []):
+            spans = row["spans"]
+            text = "".join(s["text"] for s in spans)
+            if not text.strip():
+                continue
+            font = max(spans, key=lambda s: len(s["text"].strip()))
+            lines.append(PDFLine(
+                text, tuple(row["bbox"]), font["font"], font["size"],
+                bool(font["flags"] & fitz.TEXT_FONT_BOLD), number,
+                bool(font["flags"] & fitz.TEXT_FONT_MONOSPACED),
+            ))
+        if lines:
+            blocks.append(PDFBlock(lines))
+    return PDFPage(number, data["width"], data["height"], blocks,
+                   text_page.extractText().strip())

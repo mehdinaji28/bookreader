@@ -138,7 +138,7 @@ def _read_document(path: str, ext: str) -> dict:
     DOCX and EPUB pages are kept in memory so the file is not parsed again.
     """
     if ext == ".pdf":
-        return pdf_service.get_pdf_info(path)
+        return {**pdf_service.get_pdf_info(path), "page_cache": pdf_service.PageCache()}
     if ext == ".docx":
         pages = docx_service.load_docx_pages(path)
     else:
@@ -177,13 +177,22 @@ async def delete_document(doc_id: str):
     # Delete the file first and forget the record only after that worked, so a
     # failed delete (on Windows, a file still open elsewhere) can be retried.
     try:
-        path.unlink(missing_ok=True)
+        await run_in_threadpool(_delete_file, path, documents.get(doc_id))
     except OSError as e:
         raise HTTPException(
             409, f"فایل الان قابل حذف نیست (شاید هنوز در حال خواندن است). کمی بعد دوباره امتحان کنید. ({e})"
         )
     documents.pop(doc_id, None)
     return {"deleted": doc_id}
+
+
+def _delete_file(path: Path, doc: dict | None):
+    if doc and doc["type"] == "pdf":
+        with pdf_service.pdf_lock:
+            path.unlink(missing_ok=True)
+            doc["page_cache"].clear()
+    else:
+        path.unlink(missing_ok=True)
 
 
 def _upload_path(doc_id: str) -> Path | None:
@@ -227,8 +236,11 @@ async def get_page_content(doc_id: str, page_num: int, text_only: bool = False):
 def _read_page(doc: dict, page_num: int, text_only: bool) -> dict:
     """Text (and for a PDF, the image) of one page. ValueError if out of range."""
     if doc["type"] == "pdf":
-        text = pdf_service.get_pdf_page_text(doc["path"], page_num)
-        image_b64 = None if text_only else pdf_service.get_pdf_page_image(doc["path"], page_num)
+        with pdf_service.pdf_lock:
+            text = pdf_service.get_pdf_page_text(
+                doc["path"], page_num, doc["profile"], doc["page_cache"]
+            )
+            image_b64 = None if text_only else pdf_service.get_pdf_page_image(doc["path"], page_num)
         return {"text": text, "image": image_b64, "page": page_num}
 
     pages = doc["pages"]

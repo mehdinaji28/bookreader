@@ -1,3 +1,5 @@
+import pytest
+
 from services import docx_service, pdf_service
 from conftest import TEST_DOCS
 
@@ -76,3 +78,126 @@ def test_docx_parsed_once(client, monkeypatch):
         assert client.get(f"/api/document/{doc_id}/page/1").status_code == 200
 
     assert len(calls) == 1
+
+
+def test_document_profiles_are_isolated(client, tmp_path):
+    import main
+    from pdf_fixtures import make_pdf
+
+    def profile(title):
+        path = make_pdf(tmp_path, [[(30, 30, title)]] * 3, title + ".pdf")
+        doc_id = client.post("/api/upload", files={"file": (path.name, path.read_bytes())}).json()["document_id"]
+        return main.documents[doc_id]["profile"]
+
+    first = profile("First")
+    second = profile("Second")
+    assert first and second and first.isdisjoint(second)
+
+
+def upload_path(client, path):
+    response = client.post("/api/upload", files={"file": (path.name, path.read_bytes())})
+    assert response.status_code == 200
+    return response.json()["document_id"]
+
+
+def upload_book(client, tmp_path, count=4):
+    from pdf_fixtures import make_pdf
+
+    return upload_path(client, make_pdf(tmp_path, [
+        [(30, 30, "Book"), (40, 100, f"Sample {n}\ntext."), (40, 770, str(n))]
+        for n in range(1, count + 1)
+    ]))
+
+
+def get_page(client, doc_id, number=1, text_only=True):
+    response = client.get(f"/api/document/{doc_id}/page/{number}", params={"text_only": text_only})
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_page_api_returns_clean_text(client, tmp_path, mock_ollama):
+    requests = mock_ollama(lambda req: None)
+    doc_id = upload_book(client, tmp_path)
+    assert get_page(client, doc_id) == {"page": 1, "image": None, "text": "Sample 1 text."}
+    assert not requests
+
+
+def test_text_only_matches_normal_request(client, tmp_path):
+    doc_id = upload_book(client, tmp_path)
+    assert get_page(client, doc_id, 2)["text"] == get_page(client, doc_id, 2, False)["text"] == "Sample 2 text."
+
+
+def test_pdf_image_is_preserved(client, tmp_path):
+    import main
+
+    doc_id = upload_book(client, tmp_path)
+    body = get_page(client, doc_id, 3, False)
+    assert body["image"] == pdf_service.get_pdf_page_image(main.documents[doc_id]["path"], 3)
+    assert body["page"] == 3
+
+
+def test_empty_page_remains_empty(client, tmp_path):
+    from pdf_fixtures import make_pdf
+
+    doc_id = upload_path(client, make_pdf(tmp_path, [[]]))
+    body = get_page(client, doc_id, 1, False)
+    assert body["image"] and body["text"] == ""
+
+
+def test_page_cache_avoids_reprocessing(client, tmp_path, monkeypatch):
+    import main
+
+    doc_id = upload_book(client, tmp_path)
+    get_page(client, doc_id, 2)
+    cache = main.documents[doc_id]["page_cache"]
+    assert "Book" in cache[2].raw_text and cache[2].clean_text == "Sample 2 text."
+    monkeypatch.setattr(pdf_service, "_process", lambda *args: pytest.fail("reprocessed"))
+    assert get_page(client, doc_id, 2)["text"] == "Sample 2 text."
+
+
+def test_page_cache_is_bounded(client, tmp_path):
+    import main
+
+    doc_id = upload_book(client, tmp_path, 23)
+    for n in range(1, 20):
+        get_page(client, doc_id, n)
+    get_page(client, doc_id, 1)
+    get_page(client, doc_id, 21)
+    cache = main.documents[doc_id]["page_cache"]
+    assert len(cache) == 20 and 1 in cache and 3 not in cache
+
+
+def test_document_delete_clears_cache(client, tmp_path):
+    import main
+
+    doc_id = upload_book(client, tmp_path)
+    get_page(client, doc_id)
+    cache = main.documents[doc_id]["page_cache"]
+    assert cache
+    assert client.delete(f"/api/document/{doc_id}").status_code == 200
+    assert doc_id not in main.documents and not cache
+
+
+def test_concurrent_page_reads_are_consistent(client, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    doc_id = upload_book(client, tmp_path)
+    numbers = [2, 1, 2, 4, 3, 1]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda n: get_page(client, doc_id, n)["text"], numbers))
+    assert results == [f"Sample {n} text." for n in numbers]
+
+
+def test_docx_behavior_unchanged(client):
+    body = get_page(client, _upload(client, "sample.docx"), 1, False)
+    assert "Deep Learning Overview" in body["text"] and body["image"] is None
+
+
+def test_epub_behavior_unchanged(client, tmp_path):
+    from test_epub import _chapter, _make_epub
+
+    chapter = _chapter("First", ["Original content."])
+    path = tmp_path / "test.epub"
+    _make_epub(path, [chapter], [chapter])
+    body = get_page(client, upload_path(client, path), 1, False)
+    assert "Original content." in body["text"] and body["image"] is None
