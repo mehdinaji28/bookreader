@@ -1,7 +1,7 @@
 """Document-scoped paragraph translation, resume checkpoints and NDJSON events."""
 import asyncio
-from collections import defaultdict
 from dataclasses import dataclass, field
+from time import monotonic
 from uuid import uuid4
 
 import httpx
@@ -58,54 +58,78 @@ class ParagraphTranslation:
         self.manager = manager
         self.repo = manager.repository
         self.jobs = {}
-        self.listeners = defaultdict(set)
-        self.partials = {}
+        self.listeners = manager.group.listeners
         self.refinements = set()
 
-    def entry(self, key):
-        e = self.repo.read(key)
+    def entry(self, key, e=None):
+        e = e or self.repo.read(key)
         v = e.current
         return dict(revision=e.revision, state=e.state, text=v.text if v else "",
                     translated_cells=v.cells if v else None,
                     kind=v.kind if v else None, model=v.model if v else None,
-                    partial=self.partials.get(key, ""), can_undo=e.previous is not None)
+                    partial=e.partial, can_undo=e.previous is not None)
 
     def rows(self, page, paragraphs, language, physical):
         result = []
+        entries = self.repo.read_many([TranslationKey.for_paragraph(p, language) for p in paragraphs])
         for p in paragraphs:
             key = TranslationKey.for_paragraph(p, language)
             pieces = [physical[s.start:s.end] for s in p.sources if s.page == page]
             result.append(dict(paragraph_id=p.paragraph_id, source="\n\n".join(pieces),
                                pages=list(dict.fromkeys(s.page for s in p.sources)),
-                               block_kind=p.kind, **self.entry(key)))
+                               block_kind=p.kind, **self.entry(key, entries[key])))
         return result
 
     async def _generate(self, p, key, req):
         if p.kind == "table":
             return await translate_table(p.cells, key.language, req.model, req.background)
-        if req.action != "resume":
-            self.partials.pop(key, None)
-        prefix = resume_prefix(self.partials.get(key, ""))
+        active = await run_in_threadpool(self.repo.read, key)
+        draft = active.partial if req.action == "resume" else ""
+        options = ollama.generation_options()
+        model = req.model
+        if draft:
+            previous = active.attempt or {}
+            if previous.get("model"):
+                model = await ollama._resolve_model(req.model)
+            if (previous.get("prompt") != PROMPT_VERSION or previous.get("options") != options
+                    or previous.get("model") != model):
+                raise ValueError("مدل یا تنظیمات تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
+        elif active.partial:
+            await run_in_threadpool(self.repo.checkpoint, key, "", None, active.revision)
+        prefix = resume_prefix(draft)
         neighbors = await run_in_threadpool(self.index.neighbors, p)
         before, after = select_context(p, neighbors)
         usage = ollama.GenerationUsage()
         suffix = ""
         current = prefix
-        async for token in ollama.stream_translate(
-            p.text, key.language, req.model, before, after, prefix,
-            usage=usage, paragraph=True, background=req.background
-        ):
-            suffix += token
-            current = join_partial(prefix, suffix)
-            if current == prefix:
-                continue
-            self.partials[key] = current
-            for listener in self.listeners.get(key, ()):
-                listener.send("token", text=token, partial=current)
-        ollama.validate_generation(usage.done, usage.done_reason,
-                                   current[len(prefix):])
-        return Version(current, model=usage.model,
-                       prompt_version=PROMPT_VERSION, settings=(("num_ctx", str(ollama.NUM_CTX)),))
+        last_saved = draft
+        last_time = monotonic()
+
+        async def checkpoint():
+            attempt = {"model": usage.model or model, "prompt": PROMPT_VERSION, "options": options}
+            await run_in_threadpool(self.repo.checkpoint, key, current, attempt, active.revision)
+
+        try:
+            async for token in ollama.stream_translate(
+                p.text, key.language, model, before, after, prefix,
+                usage=usage, paragraph=True, background=req.background
+            ):
+                suffix += token
+                current = join_partial(prefix, suffix)
+                if current == prefix:
+                    continue
+                if current != last_saved and monotonic() - last_time >= 2:
+                    await checkpoint()
+                    last_time, last_saved = monotonic(), current
+                for listener in self.listeners.get(key, ()):
+                    listener.send("token", text=token, partial=current)
+            ollama.validate_generation(usage.done, usage.done_reason, current[len(prefix):])
+        except (Exception, asyncio.CancelledError):
+            if current != prefix and current != last_saved:
+                await checkpoint()
+            raise
+        return Version(current, model=usage.model, prompt_version=PROMPT_VERSION,
+                       settings=tuple((k, str(v)) for k, v in options.items()))
 
     def stop(self, job):
         if job.stopped:
@@ -120,13 +144,24 @@ class ParagraphTranslation:
             else:
                 self.manager.cancel(job.key)
 
+    async def release(self):
+        # A second reader may still be consuming our generation. Wait for it
+        # before closing the original reader's index and undo file.
+        for task in self.refinements:
+            task.cancel()
+        for job in self.jobs.values():
+            self.stop(job)
+        owned = tuple(self.manager.owned)
+        if owned:
+            await asyncio.gather(*(asyncio.shield(task) for task in owned), return_exceptions=True)
+        self.manager.close()
+
     def close(self):
         for task in self.refinements:
             task.cancel()
         for job in self.jobs.values():
             self.stop(job)
         self.manager.close()
-        self.partials.clear()
 
     async def _produce(self, job, paragraphs, req):
         try:
@@ -136,13 +171,15 @@ class ParagraphTranslation:
                 if not p.translatable:
                     continue
                 key = job.key = TranslationKey.for_paragraph(p, req.target_lang)
-                entry = self.repo.read(key)
+                entry = await run_in_threadpool(self.repo.read, key)
+                if job.stopped:
+                    break
                 if req.background and (entry.current or entry.state in {"failed", "stopped"}):
                     continue
                 retry_single = (req.paragraph_id and req.action == "resume"
                                 and entry.state in {"failed", "stopped"})
                 if entry.current and req.action != "restart" and not retry_single:
-                    job.send("paragraph_done", entry=self.entry(key))
+                    job.send("paragraph_done", entry=self.entry(key, entry))
                     continue
                 self.listeners[key].add(job)
                 job.send("start", entry=self.entry(key))
@@ -153,8 +190,7 @@ class ParagraphTranslation:
                     )
                     if job.stopped:
                         break
-                    self.partials.pop(key, None)
-                    job.send("paragraph_done", entry=self.entry(key))
+                    job.send("paragraph_done", entry=await run_in_threadpool(self.entry, key))
                 finally:
                     listeners = self.listeners.get(key)
                     if listeners is not None:
@@ -163,7 +199,7 @@ class ParagraphTranslation:
                             del self.listeners[key]
             job.send("stopped" if job.stopped else "done")
         except asyncio.CancelledError:
-            job.send("stopped", entry=self.entry(job.key) if job.key else None)
+            job.send("stopped", entry=await self._safe_entry(job.key))
         except Exception as exc:
             if isinstance(exc, (httpx.ConnectError, ollama.OllamaUnavailable)):
                 message = "ارتباط با Ollama برقرار نشد. اجرای ollama serve را بررسی کنید."
@@ -171,7 +207,13 @@ class ParagraphTranslation:
                 message = "مهلت پاسخ مدل تمام شد."
             else:
                 message = str(exc) or "ترجمه کامل نشد."
-            job.send("error", message=message, entry=self.entry(job.key) if job.key else None)
+            job.send("error", message=message, entry=await self._safe_entry(job.key))
+
+    async def _safe_entry(self, key):
+        try:
+            return await run_in_threadpool(self.entry, key) if key else None
+        except RuntimeError:
+            return None
 
     async def stream(self, paragraphs, req):
         job = Job()
@@ -203,7 +245,8 @@ class ParagraphTranslation:
                 await asyncio.wait({task}, timeout=.2)
             if disconnected and await disconnected():
                 raise asyncio.CancelledError
-            return Version(task.result(), "refined", model, "refine-v1")
+            return Version(task.result(), "refined", model, "refine-v1",
+                           tuple((k, str(v)) for k, v in ollama.generation_options(0.35).items()))
         finally:
             self.refinements.discard(task)
             if not task.done():
@@ -214,16 +257,15 @@ class ParagraphTranslation:
         if p.kind == "table" and req.action != "undo":
             raise ValueError("ویرایش متنی و روان‌سازی برای جدول در دسترس نیست.")
         key = TranslationKey.for_paragraph(p, req.target_lang)
-        entry = self.repo.read(key)
+        entry = await run_in_threadpool(self.repo.read, key)
         if entry.revision != req.revision or entry.current is None or self.listeners.get(key):
             raise ValueError("نسخه تغییر کرده یا ترجمه در حال اجراست.")
         if req.action == "undo":
-            self.repo.undo(key, expected=req.revision)
+            await run_in_threadpool(self.repo.undo, key, expected=req.revision)
         else:
             if req.action == "refine":
                 version = await self._refine(p, req, entry.current.text, disconnected)
             else:
-                version = Version(req.text, "edited", entry.current.model)
-            self.repo.save(key, version, expected=req.revision)
-        self.partials.pop(key, None)
-        return self.entry(key)
+                version = Version(req.text, "edited")
+            await run_in_threadpool(self.repo.save, key, version, expected=req.revision)
+        return await run_in_threadpool(self.entry, key)

@@ -6,16 +6,19 @@ import asyncio
 import json
 import hashlib
 import uuid
-from contextlib import contextmanager, aclosing
+from contextlib import contextmanager, aclosing, asynccontextmanager
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 import config
+from db.engine import Database, StorageError
+from db.documents import DocumentStore, delete_book
+from db.translations import SQLiteRepository
 from models.schemas import (
     TranslateRequest, RefineRequest, ChatRequest,
     TranslateResponse, ChatResponse, DocumentInfo,
@@ -24,13 +27,33 @@ from models.schemas import (
 from services import ollama_service, pdf_service, docx_service, epub_service
 from services.paragraph_index import ParagraphIndex
 from services.translation_manager import TranslationManager
-from services.translation_repository import MemoryRepository
 from services.paragraph_translation import ParagraphTranslation
 from services.progress import ReadingProgress
 
 # ─── App Setup ────────────────────────────────────────────────
 
-app = FastAPI(title="Local Translate Tool", version="1.0.0")
+@asynccontextmanager
+async def lifespan(application):
+    db = Database(DB_PATH)
+    try:
+        await run_in_threadpool(db.start)
+        application.state.db = db
+        application.state.catalog_lock = asyncio.Lock()
+        yield
+    finally:
+        for doc in documents.values():
+            doc["paragraphs"].close()
+            doc["paragraph_index"].close()
+        documents.clear()
+        db.close()
+
+
+app = FastAPI(title="Local Translate Tool", version="1.0.0", lifespan=lifespan)
+
+
+@app.exception_handler(StorageError)
+async def storage_error(request, exc):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,6 +66,7 @@ app.add_middleware(
 # Always backend/uploads, whichever folder the server is started from.
 # The folder is created on the first upload, not at import.
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+DB_PATH = Path(__file__).resolve().parent / "data" / "memory.sqlite3"
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
 
 # نگهداری اطلاعات فایل‌های آپلود‌شده در حافظه
@@ -69,7 +93,7 @@ def ollama_errors(action: str):
     """
     try:
         yield
-    except HTTPException:
+    except (HTTPException, StorageError):
         raise
     except ollama_service.ModelNotFound as e:
         raise HTTPException(400, str(e))
@@ -110,28 +134,48 @@ async def upload_document(file: UploadFile = File(...)):
             path=str(save_path) if ext == ".pdf" else None,
             profile=info.get("profile"), cache=info.get("page_cache"),
         )
-    except Exception as e:
+    except Exception:
         save_path.unlink(missing_ok=True)
-        raise HTTPException(500, f"Error reading file: {e}")
+        raise HTTPException(500, "خواندن فایل ممکن نشد. قالب و محتوای فایل را بررسی کنید.") from None
 
-    repository = MemoryRepository()
-    manager = TranslationManager(repository)
-    documents[doc_id] = {
-        "translations": repository,
-        "translation_manager": manager,
-        "reader": ReadingProgress(index),
-        "paragraphs": ParagraphTranslation(index, manager),
-        "document_fingerprint": saved,
-        "paragraph_index": index,
-        "path": str(save_path),
-        "filename": file.filename,
-        "type": ext.lstrip("."),
-        **info,
-    }
+    async with app.state.catalog_lock:
+        try:
+            storage = await run_in_threadpool(
+                DocumentStore.register, app.state.db, doc_id, saved, Path(file.filename).name,
+                ext, index.version, index.total_pages)
+            index.storage = storage
+        except ValueError as exc:
+            save_path.unlink(missing_ok=True)
+            raise HTTPException(409, str(exc)) from None
+        except Exception:
+            save_path.unlink(missing_ok=True)
+            raise
+        repository = SQLiteRepository(storage)
+        position = await run_in_threadpool(storage.position, saved)
+        reader = ReadingProgress(index, position)
+        shared = next((doc["translation_manager"].group for doc in documents.values()
+                       if doc["storage"] == storage), None)
+        manager = TranslationManager(repository, shared)
+        documents[doc_id] = {
+            "book_id": storage.book_id,
+            "storage": storage,
+            "translations": repository,
+            "translation_manager": manager,
+            "reader": reader,
+            "paragraphs": ParagraphTranslation(index, manager),
+            "document_fingerprint": saved,
+            "paragraph_index": index,
+            "path": str(save_path),
+            "filename": file.filename,
+            "type": ext.lstrip("."),
+            **info,
+        }
 
     return DocumentInfo(
         document_id=doc_id,
         filename=file.filename,
+        last_page=reader.last_page,
+        last_paragraph_id=reader.last_paragraph,
         total_pages=info["total_pages"],
         file_type=ext.lstrip("."),
     )
@@ -180,67 +224,52 @@ async def get_document_info(doc_id: str):
     return DocumentInfo(
         document_id=doc_id,
         filename=doc["filename"],
+        last_page=doc["reader"].last_page,
+        last_paragraph_id=doc["reader"].last_paragraph,
         total_pages=doc["total_pages"],
         file_type=doc["type"],
     )
 
 
+@app.post("/api/document/{doc_id}/release")
+async def release_document(doc_id: str):
+    """Drop this reader's resources without deleting any files or translations."""
+    doc = documents.pop(doc_id, None)
+    if doc:
+        await doc["paragraphs"].release()
+        await run_in_threadpool(doc["paragraph_index"].close)
+    return {"released": doc_id}
+
+
 @app.delete("/api/document/{doc_id}")
 async def delete_document(doc_id: str):
-    """Delete an uploaded document: its file on disk and its record in memory.
+    """Explicit deletion covers only copies registered by this application."""
+    removed = []
 
-    Only when the user asks (delete button); nothing is ever deleted automatically.
-    After a server restart (--reload) the record is gone from memory, but the
-    file can still be on disk: it is found by its id and deleted too.
-    """
-    path = _upload_path(doc_id)
-    if path is None:
-        raise HTTPException(404, "Document not found")
-
-    # Delete the file first and forget the record only after that worked, so a
-    # failed delete (on Windows, a file still open elsewhere) can be retried.
-    try:
-        await run_in_threadpool(_delete_file, path, documents.get(doc_id))
-    except OSError as e:
-        raise HTTPException(
-            409, f"فایل الان قابل حذف نیست (شاید هنوز در حال خواندن است). کمی بعد دوباره امتحان کنید. ({e})"
-        )
-    removed = documents.pop(doc_id, None)
-    if removed and "paragraphs" in removed:
-        removed["paragraphs"].close()
-    return {"deleted": doc_id}
-
-
-def _delete_file(path: Path, doc: dict | None):
-    if doc and doc["type"] == "pdf":
+    def unlink_copy(key, extension):
+        if str(uuid.UUID(key)) != key or extension not in SUPPORTED_EXTENSIONS:
+            raise StorageError()
+        path = UPLOAD_DIR / (key + extension)
         with pdf_service.pdf_lock:
             path.unlink(missing_ok=True)
-            doc["page_cache"].clear()
-    else:
-        path.unlink(missing_ok=True)
-    if doc and "paragraph_index" in doc:
-        doc["paragraph_index"].close()
+        removed.append(key)
 
-
-def _upload_path(doc_id: str) -> Path | None:
-    """The file of this document, or None if there is none.
-
-    For an id that is not in memory, only a real UUID is looked up, and only as
-    UPLOAD_DIR/<uuid>.<pdf|docx|epub>, so no other file can ever be touched.
-    """
-    if doc_id in documents:
-        return Path(documents[doc_id]["path"])
-    try:
-        canonical = str(uuid.UUID(doc_id))
-    except ValueError:
-        return None
-    if canonical != doc_id:
-        return None
-    for ext in SUPPORTED_EXTENSIONS:
-        candidate = UPLOAD_DIR / f"{doc_id}{ext}"
-        if candidate.exists():
-            return candidate
-    return None
+    async with app.state.catalog_lock:
+        try:
+            copies = await run_in_threadpool(delete_book, app.state.db, doc_id, unlink_copy)
+            if not copies:
+                raise HTTPException(404, "سند ثبت‌شده پیدا نشد.")
+        except OSError:
+            raise HTTPException(409, "حذف کامل نشد. فایل‌های باز را ببندید و دوباره تلاش کنید.")
+        finally:
+            # Even on partial failure, never serve an upload whose file is gone.
+            for key in removed:
+                if doc := documents.pop(key, None):
+                    doc["paragraphs"].close()
+                    doc["paragraph_index"].close()
+                    if "page_cache" in doc:
+                        doc["page_cache"].clear()
+    return {"deleted": doc_id}
 
 
 # ─── 4.4  Page Content ───────────────────────────────────────
@@ -256,8 +285,8 @@ async def get_page_content(doc_id: str, page_num: int, text_only: bool = False):
         return await run_in_threadpool(_read_page, doc, page_num, text_only)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    except Exception as e:
-        raise HTTPException(500, f"Error reading page: {e}")
+    except Exception:
+        raise HTTPException(500, "خواندن صفحه ممکن نشد.") from None
 
 
 def _read_page(doc: dict, page_num: int, text_only: bool) -> dict:
@@ -306,7 +335,7 @@ async def paragraph_rows(doc_id: str, page_num: int, target_lang: str = "fa"):
         structure = await run_in_threadpool(
             pdf_service.read_structure, doc["path"], page_num, doc["profile"], doc["page_cache"]
         )
-        rows = service.rows(page_num, paragraphs, target_lang, structure.clean_text)
+        rows = await run_in_threadpool(service.rows, page_num, paragraphs, target_lang, structure.clean_text)
         for row, paragraph in zip(rows, paragraphs, strict=True):
             if paragraph.kind == "table":
                 block = structure.blocks[paragraph.sources[0].block]
@@ -320,7 +349,7 @@ async def paragraph_rows(doc_id: str, page_num: int, target_lang: str = "fa"):
             ]
     else:
         physical = await run_in_threadpool(_read_page, doc, page_num, True)
-        rows = service.rows(page_num, paragraphs, target_lang, physical["text"])
+        rows = await run_in_threadpool(service.rows, page_num, paragraphs, target_lang, physical["text"])
     return {"page": page_num, "rows": rows}
 
 

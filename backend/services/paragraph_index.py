@@ -1,6 +1,6 @@
 """One index per open document. Keep PDF addresses, not another cache of books."""
 from . import pdf_service
-from .paragraphs import Paragraph, Source, VirtualPages
+from .paragraphs import Paragraph, Source, VirtualPages, STRUCTURE_VERSION
 
 # Version 3 groups PDF table cells under one physical address.
 # DOCX and EPUB retain their original identities.
@@ -21,6 +21,9 @@ class ParagraphIndex:
     def __init__(self, fingerprint, total_pages, *, path=None, profile=None, cache=None,
                  virtual: VirtualPages | None = None):
         self.fingerprint = fingerprint
+        self.version = STRUCTURE_VERSION if virtual is not None else PDF_STRUCTURE_VERSION
+        self.storage = None
+        self._stored = set()
         self.total_pages = total_pages
         self._pdf = (path, profile, cache)
         self._origins = {}
@@ -50,8 +53,11 @@ class ParagraphIndex:
     def close(self):
         with pdf_service.pdf_lock:
             self._closed = True
+            if self._pdf[2] is not None:
+                self._pdf[2].clear()
             self._origins.clear()
             self._visited.clear()
+            self._stored.clear()
             self._virtual.clear()
 
     def advance(self, cursor: int, count: int):
@@ -59,7 +65,7 @@ class ParagraphIndex:
         if cursor < 1 or count <= 0:
             raise ValueError("Invalid index range")
         for n in range(cursor, min(cursor + count, self.total_pages + 1)):
-            if n not in self._visited:
+            if n not in (self._stored if self.storage else self._visited):
                 self.page(n)
         return cursor + count if cursor + count <= self.total_pages else None
 
@@ -79,13 +85,26 @@ class ParagraphIndex:
 
     def get(self, paragraph_id):
         with pdf_service.pdf_lock:
-            number, _ = self._origins[paragraph_id]
-            for p in self.page(number):
-                if p.paragraph_id == paragraph_id:
-                    return p
+            origin = self._origins.get(paragraph_id)
+        if origin:
+            number = origin[0]
+        elif self.storage and not self._closed:
+            number = self.storage.origin(paragraph_id)
+        else:
             raise KeyError(paragraph_id)
+        for p in self.page(number):
+            if p.paragraph_id == paragraph_id:
+                return p
+        raise KeyError(paragraph_id)
 
-    def page(self, number: int) -> tuple[Paragraph, ...]:
+    def page(self, number):
+        paragraphs = self._extract(number)
+        if self.storage and number not in self._stored:
+            self.storage.save_page(number, paragraphs)
+            self._stored.add(number)
+        return paragraphs
+
+    def _extract(self, number: int) -> tuple[Paragraph, ...]:
         with pdf_service.pdf_lock:
             if self._closed or not 1 <= number <= self.total_pages:
                 raise ValueError("Document closed or page out of range")
@@ -116,7 +135,9 @@ class ParagraphIndex:
                 sources = tuple(_source(linked[n], i) for n, i in logical.sources)
                 p = Paragraph(self.fingerprint, ("pdf", *logical.sources[0]),
                               logical.text, sources, page.blocks[block].kind,
-                              structure_version=PDF_STRUCTURE_VERSION,
+                              structure_version=self.version,
+                              spans=tuple(page.blocks[block].table_spans.items()),
+                              estimated_grid=page.blocks[block].estimated_grid,
                               cells=tuple(tuple(v or "" for v in row) for row in cells) if cells else None)
                 self._remember(p)
                 paragraphs.append(p)

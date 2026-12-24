@@ -315,11 +315,7 @@ POLISHED TRANSLATION:"""
         "prompt": prompt,
         "stream": False,
         "keep_alive": "15m",
-        "options": {
-            "num_ctx": NUM_CTX,
-            "temperature": 0.35,
-            "top_p": 0.9,
-        },
+        "options": generation_options(0.35),
     }
     if await _supports_thinking(model):
         payload["think"] = False
@@ -396,6 +392,10 @@ def validate_generation(done, reason, text):
         raise OllamaError("پاسخ مدل ناقص است. دوباره تلاش کنید.")
 
 
+def generation_options(temperature=0.25):
+    return {"num_ctx": NUM_CTX, "temperature": temperature, "top_p": 0.9}
+
+
 async def stream_translate(
     text: str,
     target_lang: str = "fa",
@@ -430,11 +430,7 @@ async def stream_translate(
         "prompt": prompt,
         "stream": True,
         "keep_alive": "15m",
-        "options": {
-            "num_ctx": NUM_CTX,
-            "temperature": 0.25,
-            "top_p": 0.9,
-        },
+        "options": generation_options(),
     }
     if table_keys:
         payload["format"] = {

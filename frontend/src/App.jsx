@@ -16,6 +16,7 @@ import ConfirmDialog from './components/ConfirmDialog';
 import { useStoredState } from './lib/ui';
 import {
   uploadFile,
+  releaseDocument,
   deleteDocument,
   getPageContent,
   chatWithAI,
@@ -161,6 +162,15 @@ export default function App() {
 
   // ─── Document handlers ───────────────────────────────────
 
+  useEffect(() => {
+    if (!docId) return;
+    const release = event => {
+      if (!event.persisted) releaseDocument(docId);
+    };
+    window.addEventListener('pagehide', release);
+    return () => window.removeEventListener('pagehide', release);
+  }, [docId]);
+
   const handleFileSelect = async (file) => {
     const problem = fileProblem(file);
     if (problem) {
@@ -171,12 +181,13 @@ export default function App() {
       setUploading(true);
       setError('');
       const info = await uploadFile(file);
+      if (docId) releaseDocument(docId);
       setDocId(info.document_id);
       setDocInfo(info);
       setPageError('');
       setPageLoading(true);
       setPageData(null);
-      setCurrentPage(1);
+      setCurrentPage(info.last_page >= 1 && info.last_page <= info.total_pages ? info.last_page : 1);
       resetConversation();
       setSourceView('image');
       if (info.file_type === 'pdf') setReadingMode('side');
@@ -194,17 +205,14 @@ export default function App() {
     try {
       await deleteDocument(docId);
     } catch (err) {
-      // 404: the server no longer knows it (e.g. it restarted), so it is gone already
-      if (err?.response?.status !== 404) {
-        setError('خطا در حذف سند: ' + errorMessage(err));
-        return;
-      }
+      setError('خطا در حذف سند: ' + errorMessage(err));
+      return;
     }
     closeDocument();
   };
 
-  // Back to the empty state. Only after the delete worked, so a failed delete
-  // (409) leaves the translation running.
+  // Back to the empty state. Only after the delete worked, so a partial failure
+  // must leave the retry action available.
   const closeDocument = () => {
     setDocId(null);
     setDocInfo(null);
@@ -396,6 +404,7 @@ export default function App() {
 
             <ParagraphReader
               key={docId} ref={reader} docId={docId} page={currentPage}
+              initialParagraph={currentPage === docInfo.last_page ? docInfo.last_paragraph_id : null}
               totalPages={totalPages} pageData={pageData} loading={pageLoading}
               pageError={pageError} retryPage={retryPage}
               view={sourceView} setView={setSourceView} mode={readingMode} swapped={panesSwapped}
@@ -456,7 +465,7 @@ export default function App() {
       <ConfirmDialog
         open={confirmDelete}
         title={`«${docInfo?.filename ?? ''}» حذف شود؟`}
-        body="فایل آپلودشده و ترجمه‌های این جلسه پاک می‌شوند و برگشت‌پذیر نیست."
+        body="همهٔ کپی‌های ثبت‌شدهٔ این کتاب در برنامه، متن، ترجمه‌ها و ویرایش‌های همهٔ زبان‌ها، پیش‌نویس‌ها و پیشرفت مطالعه حذف می‌شوند. فایل اصلی شما حفظ می‌شود. این کار برگشت‌پذیر نیست."
         confirmLabel="حذف کن"
         onConfirm={handleDeleteDocument}
         onCancel={() => setConfirmDelete(false)}

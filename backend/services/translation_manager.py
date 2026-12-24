@@ -1,16 +1,29 @@
 """Share one in-flight operation per target. Only explicit stop cancels it."""
 import asyncio
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
+
+from fastapi.concurrency import run_in_threadpool
 
 from .translation_repository import TranslationKey, TranslationRepository, Version
 
 
+class WorkGroup:
+    def __init__(self):
+        self.jobs = {}
+        self.listeners = defaultdict(set)
+        self.cancelled = set()
+        self.generating = set()
+
+
 class TranslationManager:
-    def __init__(self, repository: TranslationRepository):
+    def __init__(self, repository: TranslationRepository, group=None):
         self.repository = repository
-        self._jobs: dict[TranslationKey, asyncio.Task] = {}
-        self._cancelled = set()
+        self.group = group or WorkGroup()
+        self._jobs = self.group.jobs
+        self._cancelled = self.group.cancelled
         self._closed = False
+        self.owned = set()
 
     async def translate(self, key: TranslationKey, generate: Callable[[], Awaitable[Version]],
                         *, restart: bool = False) -> Version:
@@ -18,46 +31,60 @@ class TranslationManager:
             raise RuntimeError("Document closed")
         task = self._jobs.get(key)
         if task is None or task.done():
-            entry = self.repository.read(key)
-            if entry.current is not None and not restart:
-                return entry.current
-            task = asyncio.create_task(self._run(key, generate, entry.revision))
+            task = asyncio.create_task(self._run(key, generate, restart))
             self._jobs[key] = task
+            self.owned.add(task)
             task.add_done_callback(lambda done: self._forget(key, done))
         elif restart:
             raise ValueError("Translation already running")
         return await asyncio.shield(task)
 
     def _forget(self, key, task):
+        self.owned.discard(task)
         self._cancelled.discard(task)
         if self._jobs.get(key) is task:
             del self._jobs[key]
         if not task.cancelled():
             task.exception()  # A disconnected observer may no longer be awaiting it.
 
-    async def _run(self, key, generate, revision):
+    async def _run(self, key, generate, restart):
         repo = self.repository
-        queued = repo.transition(key, "queued", expected=revision)
-        active = repo.transition(key, "translating", expected=queued.revision)
+        entry = await run_in_threadpool(repo.read, key)
+        if entry.current is not None and not restart:
+            return entry.current
+        revision = entry.revision
         try:
-            result = await generate()
+            for state in ("queued", "translating"):
+                updated = await run_in_threadpool(repo.transition, key, state, expected=revision)
+                revision = updated.revision
+                if asyncio.current_task() in self._cancelled:
+                    raise asyncio.CancelledError
+            task = asyncio.current_task()
+            self.group.generating.add(task)
+            try:
+                result = await generate()
+            finally:
+                self.group.generating.discard(task)
             if self._closed or asyncio.current_task() in self._cancelled:
                 raise asyncio.CancelledError
-            repo.save(key, result, expected=active.revision)
+            await run_in_threadpool(repo.save, key, result, expected=revision)
             return result
         except (Exception, asyncio.CancelledError) as exc:
-            if not self._closed and repo.read(key).revision == active.revision:
-                state = "stopped" if isinstance(exc, asyncio.CancelledError) else "failed"
-                repo.transition(key, state, expected=active.revision)
+            if not self._closed and revision != entry.revision:
+                latest = await run_in_threadpool(repo.read, key)
+                if latest.revision == revision:
+                    state = "stopped" if isinstance(exc, asyncio.CancelledError) else "failed"
+                    await run_in_threadpool(repo.transition, key, state, expected=revision)
             raise
 
     def cancel(self, key: TranslationKey):
         if task := self._jobs.get(key):
-            if task.cancel():
-                self._cancelled.add(task)
+            self._cancelled.add(task)
+            if task in self.group.generating:
+                task.cancel()
 
     def close(self):
         self._closed = True
-        for task in self._jobs.values():
+        for task in self.owned:
             task.cancel()
         self.repository.close()

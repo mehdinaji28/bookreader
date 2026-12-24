@@ -3,6 +3,8 @@ from .translation_repository import TranslationKey
 
 
 def translation_progress(index, versions, language):
+    if hasattr(versions, "coverage"):
+        return versions.coverage(language, index.total_pages)
     done = total = 0
     for pid in index.ids:
         p = index.get(pid)
@@ -32,6 +34,8 @@ class ReadingProgress:
             raise ValueError("Page out of range")
         if paragraph_id and not any(p.paragraph_id == paragraph_id for p in self.index.page(page)):
             raise ValueError("Paragraph not on page")
+        if self.index.storage:
+            self.index.storage.visit(page, paragraph_id)
         self.pages.add(page)
         self.last_page, self.last_paragraph = page, paragraph_id
 

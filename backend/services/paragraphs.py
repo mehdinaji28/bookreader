@@ -51,6 +51,8 @@ class Paragraph:
     kind: str = "body"
     structure_version: int = STRUCTURE_VERSION
     cells: Grid | None = None
+    spans: tuple[tuple[str, tuple[int, int]], ...] = ()
+    estimated_grid: bool = False
     paragraph_id: str = field(init=False)
     content_hash: str = field(init=False)
 

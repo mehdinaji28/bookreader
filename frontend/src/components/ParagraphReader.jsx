@@ -22,7 +22,7 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
   const { preload, setPreload } = props;
   const { rows, targets, count, complete, busy, error, stop, change, prefetching,
     ready, retry, translate } = useParagraphs(props);
-  const [active, setActive] = useState('');
+  const [active, setActive] = useState(props.initialParagraph || '');
   const [replacement, setReplacement] = useState(null);
   const [notice, setNotice] = useState(null);
   const container = useRef(null);

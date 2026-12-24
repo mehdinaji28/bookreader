@@ -5,11 +5,14 @@
 - `mock_ollama` replaces the HTTP client in `ollama_service`, so no test calls the
   real Ollama.
 """
+import os
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+
+os.environ["TRANSLATE_TESTING"] = "1"
 
 import main
 from services import ollama_service
@@ -20,6 +23,13 @@ TEST_DOCS = Path(__file__).resolve().parents[2] / "test_docs"
 @pytest.fixture(autouse=True)
 def tmp_upload_dir(tmp_path, monkeypatch):
     """Point uploads at a temporary folder and start with no documents in memory."""
+    monkeypatch.setenv("TRANSLATE_TEST_ROOT", str(tmp_path))
+    monkeypatch.setattr(main, "DB_PATH", tmp_path / "memory.sqlite3")
+
+    async def offline(*args, **kwargs):
+        pytest.fail("Tests must inject MockTransport")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", offline)
     upload_dir = tmp_path / "uploads"
     upload_dir.mkdir()
     monkeypatch.setattr(main, "UPLOAD_DIR", upload_dir)
@@ -43,7 +53,8 @@ def fresh_ollama_caches(monkeypatch):
 
 @pytest.fixture
 def client():
-    return TestClient(main.app)
+    with TestClient(main.app) as active:
+        yield active
 
 
 @pytest.fixture

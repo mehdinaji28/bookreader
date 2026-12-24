@@ -53,7 +53,13 @@ export async function getDocumentInfo(docId) {
   return data;
 }
 
-// Deletes the uploaded file and its record on the server.
+// A tab closing or switching books only releases its in-memory reader.
+export function releaseDocument(docId) {
+  return fetch(`/api/document/${docId}/release`, { method: 'POST', keepalive: true })
+    .catch(() => { /* The backend may already be offline during pagehide. */ });
+}
+
+// Explicit deletion covers all registered copies and the book's local memory.
 export async function deleteDocument(docId) {
   const { data } = await API.delete(`/document/${docId}`);
   return data;

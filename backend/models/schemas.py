@@ -58,6 +58,8 @@ class ChatResponse(BaseModel):
     answer: str
 
 class DocumentInfo(BaseModel):
+    last_page: int | None = None
+    last_paragraph_id: str | None = None
     document_id: str
     filename: str
     total_pages: int
