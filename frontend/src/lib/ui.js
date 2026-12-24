@@ -12,11 +12,13 @@ export function parseNumber(text) {
 }
 
 // useState that survives a page refresh (localStorage, JSON).
-export function useStoredState(key, initial) {
+export function useStoredState(key, initial, migrate) {
   const [value, setValue] = useState(() => {
     try {
       const saved = localStorage.getItem(key);
-      return saved === null ? initial : JSON.parse(saved);
+      if (saved === null) return initial;
+      const parsed = JSON.parse(saved);
+      return migrate ? migrate(parsed) : parsed;
     } catch {
       return initial;
     }

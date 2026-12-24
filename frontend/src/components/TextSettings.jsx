@@ -86,7 +86,7 @@ export default function TextSettings({ settings, onChange }) {
             id="read-size"
             label="اندازهٔ متن"
             valueText={`${fa(settings.size)} پیکسل`}
-            min={14}
+            min={12}
             max={22}
             step={1}
             value={settings.size}

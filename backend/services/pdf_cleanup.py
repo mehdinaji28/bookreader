@@ -1,6 +1,7 @@
 """Conservative cleanup rules for extracted PDF text."""
 import re
 from collections import Counter
+from dataclasses import replace
 from itertools import groupby
 
 from .pdf_structure import PDFPage, PDFBlock
@@ -256,7 +257,42 @@ def _opening_title(lines, height):
     return set()
 
 
+def _inline_runs(blocks):
+    """Reunite adjacent runs before a font change can turn a word into a title."""
+    result = []
+    for block in blocks:
+        if block.kind != "body":
+            result.append(block)
+            continue
+        lines = []
+        for right in block.lines:
+            previous = lines
+            if not previous and result and result[-1].kind == "body":
+                previous = result[-1].lines
+            if previous:
+                left = previous[-1]
+                gap = right.bbox[0] - left.bbox[2]
+                size = min(left.font_size, right.font_size)
+                if (not left.monospace and not right.monospace
+                        and abs(left.font_size - right.font_size) <= 1
+                        and abs(left.bbox[3] - right.bbox[3]) <= .25 * size
+                        and 0 <= gap <= .85 * size):
+                    space = "" if gap < .12 * size or right.text.startswith((".", ",", ";", ":")) else " "
+                    previous[-1] = replace(
+                        left, text=left.text.rstrip() + space + right.text.lstrip(),
+                        bbox=(left.bbox[0], min(left.bbox[1], right.bbox[1]),
+                              right.bbox[2], max(left.bbox[3], right.bbox[3])),
+                        is_bold=left.is_bold and right.is_bold,
+                    )
+                    continue
+            lines.append(right)
+        if lines:
+            result.append(PDFBlock(lines))
+    return result
+
+
 def classify(page: PDFPage) -> None:
+    page.blocks = _inline_runs(page.blocks)
     lines = [line for block in page.blocks if block.kind == "body" for line in block.lines]
     if not lines:
         return
@@ -275,11 +311,28 @@ def classify(page: PDFPage) -> None:
         def category(line):
             if line in code:
                 return "code"
+            if (not line.monospace and line not in cells and len(block.lines) == 1
+                    and (line in title or line.is_bold or line.font_size >= size * 1.2)
+                    and re.fullmatch(r"(chapter|part|unit)\s{3,}\d+", line.text.strip(), re.I)):
+                return "heading"
             kind = _kind(line, size, cells, len(block.lines) == 1)
             return "heading" if kind == "body" and line in title else kind
 
         for kind, group in groupby(block.lines, category):
             result.append(PDFBlock(list(group), kind))
+    # A single emphasized word between two prose lines is not a section title.
+    for before, word, after in zip(result, result[1:], result[2:]):
+        if (word.kind != "heading" or len(word.lines) != 1
+                or before.kind != "body" or after.kind != "body"):
+            continue
+        a, b, c = before.lines[-1], word.lines[0], after.lines[0]
+        if (b.text.strip().islower() and len(b.text.split()) == 1
+                and a.text.rstrip()[-1].isalpha() and c.text.lstrip()[0].islower()
+                and all(abs(line.font_size - b.font_size) <= 1
+                        and abs(line.bbox[0] - b.bbox[0]) < b.font_size
+                        and .6 * b.font_size < abs(line.bbox[3] - b.bbox[3]) <= 2 * b.font_size
+                        for line in (a, c))):
+            word.kind = "body"
     page.blocks = _format_code(result)
 
 
@@ -335,28 +388,87 @@ def _continues_list(marker, previous, line, item):
     return item or indent > .4 * size
 
 
+def _body_spacing(blocks):
+    """Most frequent baseline step, in em, for loosely typeset pages."""
+    steps = Counter()
+    previous = None
+    for block in blocks:
+        if block.kind != "body":
+            previous = None
+            continue
+        for line in block.lines:
+            if previous and line.font_size > 0 and abs(previous.font_size - line.font_size) <= 1:
+                step = (line.bbox[3] - previous.bbox[3]) / line.font_size
+                if .8 <= step <= 2.5:
+                    steps[round(step, 1)] += 1
+            previous = line
+    if not steps:
+        return None
+    step, count = steps.most_common(1)[0]
+    return step if count >= 2 else None
+
+
+def _wraps(current, line, same_block, spacing):
+    previous = current.lines[-1]
+    size = line.font_size
+    if size <= 0 or abs(previous.font_size - size) > 1:
+        return False
+    step = (line.bbox[3] - previous.bbox[3]) / size
+    indent = (_text_start(line) - _text_start(previous)) / size
+    # Allow a return from a first-line indent, but never jump columns.
+    if not .55 <= step <= (spacing + .25 if spacing else 2.05) or not -4 <= indent <= 1:
+        return False
+    end = previous.text.rstrip().rstrip('”’"»)]')
+    start = line.text.lstrip()
+    width = previous.bbox[2] - previous.bbox[0]
+    if re.search(r"\b(?:Dr|Mr|Mrs|Ms|Prof|Fig|e\.g|i\.e)\.$", end, re.I):
+        return True
+    if end.endswith((".", "!", "?", "؟", "…")):
+        if len(current.lines) == 1 and len(end.split()) == 1 and start[:1].isupper():
+            return False
+        # A short last line is evidence of a paragraph break even when
+        # the extractor grouped it with the following paragraph.
+        if len(current.lines) > 1:
+            prior = current.lines[-2].bbox
+            if width < .65 * (prior[2] - prior[0]):
+                return False
+        return same_block
+    if same_block or _hyphenated(end, start):
+        return True
+    # An article can start a wrapped sentence. Treat a lone acronym as
+    # prose only when it already belongs to the preceding line.
+    if start[:1].islower() and (
+        end.casefold() in {"a", "an", "the"} or
+        (len(current.lines) > 1 and end.isalpha() and end.isupper())
+    ):
+        return True
+    if end.endswith(":") or end.isupper() or end.isnumeric():
+        return False
+    # The PDF block boundary alone is not a paragraph boundary. Require
+    # prose or a clear continuation, not just two nearby short labels.
+    return (len(end.split()) >= 3 or
+            (start[:1].islower() and (len(end.split()) >= 2 or len(current.lines) > 1)))
+
+
 def clean_body(page: PDFPage) -> None:
     # Keep one source index per paragraph, even when MuPDF groups two
     # paragraphs together. Otherwise a link could absorb the next one.
     blocks = []
+    spacing = _body_spacing(page.blocks)
     current = marker = None
     for block in page.blocks:
         if block.kind != "body":
             blocks.append(block)
             current = marker = None
             continue
-        if marker is None:
-            current = None
-        for line in block.lines:
+        for position, line in enumerate(block.lines):
             text = re.sub(r"[ \t]+", " ", line.text.strip())
             previous = current.lines[-1] if current else None
             item = _starts_item(previous.text.rstrip() if previous else "", text)
             if marker:
                 new_block = not _continues_list(marker, previous, line, item)
             else:
-                new_block = (previous is None or item or
-                             line.bbox[1] - previous.bbox[3] > .45 * line.font_size or
-                             line.bbox[0] - previous.bbox[0] > line.font_size)
+                new_block = previous is None or item or not _wraps(current, line, position > 0, spacing)
             if item:
                 marker = line
             elif new_block:

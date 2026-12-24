@@ -3,9 +3,9 @@ import re
 from bs4 import BeautifulSoup, NavigableString, Tag
 from ebooklib import epub
 
-# A chapter longer than this is split into several pages, between paragraphs,
-# so one page fits a translation prompt. A single paragraph is never cut, so a
-# page holding one very long paragraph can still be longer than this.
+from .paragraphs import VirtualPages
+
+# Display limit only. Translation budgets are independent of page boundaries.
 MAX_PAGE_CHARS = 3000
 
 # Tags that start a new paragraph. Anything else (em, a, span...) is inline.
@@ -28,22 +28,31 @@ def load_epub_pages(file_path: str) -> list[str]:
     - A long chapter is split between paragraphs (MAX_PAGE_CHARS).
     main.py keeps the list, so the file is not parsed again for every page.
     """
+    return read_epub(file_path).pages
+
+
+def read_epub(file_path: str) -> VirtualPages:
     book = epub.read_epub(file_path, options={"ignore_ncx": True})
-    pages: list[str] = []
-    for idref, _linear in book.spine:
+    result = VirtualPages()
+    for section, (idref, _linear) in enumerate(book.spine):
         item = book.get_item_with_id(idref)
         if item is None or _is_nav(item):
             continue
-        paragraphs = _paragraphs(item.get_content())
-        pages.extend(_split(paragraphs))
-    return pages or [""]
+        kinds = []
+        paragraphs = _paragraphs(item.get_content(), kinds)
+        for i, kind in enumerate(kinds):
+            result.kinds[("epub", section, i)] = kind
+        _paginate(result, section, paragraphs)
+    if not result.pages:
+        result.append([])
+    return result
 
 
 def _is_nav(item) -> bool:
     return isinstance(item, epub.EpubNav) or "nav" in getattr(item, "properties", [])
 
 
-def _paragraphs(html: bytes) -> list[str]:
+def _paragraphs(html: bytes, kinds: list[str] | None = None) -> list[str]:
     """Every piece of text in the chapter, in order, grouped into paragraphs.
 
     Walks all text nodes, so nothing is dropped: table cells, loose text
@@ -55,14 +64,16 @@ def _paragraphs(html: bytes) -> list[str]:
     paragraphs: list[str] = []
     buffer: list[str] = []
 
-    def flush() -> None:
+    def flush(kind: str) -> None:
         lines = (" ".join(line.split()) for line in "".join(buffer).split("\n"))
         text = "\n".join(line for line in lines if line)
         buffer.clear()
         if text:
             paragraphs.append(text)
+            if kinds is not None:
+                kinds.append(kind)
 
-    def walk(node) -> None:
+    def walk(node, kind="body") -> None:
         for child in node.children:
             if isinstance(child, NavigableString):
                 if type(child) is NavigableString:  # not a comment or doctype
@@ -73,19 +84,22 @@ def _paragraphs(html: bytes) -> list[str]:
             if child.name == "br":
                 buffer.append("\n")
             elif child.name == "pre":
-                flush()
+                flush(kind)
                 text = child.get_text().strip("\n")
                 if text.strip():
                     paragraphs.append(text)
+                    if kinds is not None:
+                        kinds.append("code")
             elif child.name in _BLOCK_TAGS:
-                flush()
-                walk(child)
-                flush()
+                flush(kind)
+                child_kind = "heading" if re.fullmatch("h[1-6]", child.name) else kind
+                walk(child, child_kind)
+                flush(child_kind)
             else:
-                walk(child)
+                walk(child, kind)
 
     walk(soup.body or soup)
-    flush()
+    flush("body")
     return paragraphs
 
 
@@ -94,23 +108,33 @@ def _split(paragraphs: list[str]) -> list[str]:
 
     Pages break between paragraphs. A paragraph that alone is longer than a
     page (a chapter written with <br/> lines, say) is broken first, so no page
-    is ever longer than MAX_PAGE_CHARS and its prompt always fits num_ctx.
+    is ever longer than MAX_PAGE_CHARS.
     """
-    pieces = [piece for paragraph in paragraphs for piece in _break_long(paragraph)]
-    pages: list[str] = []
-    current: list[str] = []
+    result = VirtualPages()
+    _paginate(result, 0, paragraphs)
+    return result.pages
+
+
+def _paginate(result: VirtualPages, section: int, paragraphs: list[str]):
+    def pieces():
+        for i, paragraph in enumerate(paragraphs):
+            anchor = ("epub", section, i)
+            result.originals[anchor] = paragraph
+            for piece in _break_long(paragraph):
+                yield anchor, piece
+
+    current = []
     size = 0
-    for piece in pieces:
+    for anchor, piece in pieces():
         added = len(piece) + (2 if current else 0)  # "\n\n" between paragraphs
         if current and size + added > MAX_PAGE_CHARS:
-            pages.append("\n\n".join(current))
+            result.append(current)
             current, size = [], 0
             added = len(piece)
-        current.append(piece)
+        current.append((anchor, piece))
         size += added
     if current:
-        pages.append("\n\n".join(current))
-    return pages
+        result.append(current)
 
 
 # How a too-long text is broken, gentlest first: (split pattern, joiner).

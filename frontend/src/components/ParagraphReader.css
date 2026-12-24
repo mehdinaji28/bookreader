@@ -1,0 +1,91 @@
+.paragraph-reader {
+  --pair-line: #ded8cb;
+  --pair-wash: #e6f0ea;
+  --pair-hint: #f6f1e4;
+  --pair-accent: #2e6b5e;
+  container-type: inline-size;
+}
+.dark .paragraph-reader {
+  --pair-line: #394248;
+  --pair-wash: #213d37;
+  --pair-hint: #353126;
+  --pair-accent: #88d0b9;
+}
+.paragraph-reader button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 6px 13px; font-size: 14px; border: 1px solid var(--pair-line); border-radius: 10px;
+}
+.paragraph-reader button:disabled { opacity: .52; cursor: default }
+.paragraph-reader button:where(:not(.pdf-hit)):hover:enabled { color: var(--pair-accent); background: var(--pair-wash) }
+.paragraph-reader button.primary { color: var(--surface); background: var(--pair-accent); border-color: transparent }
+.paragraph-reader small { font-size: 13px; color: var(--muted) }
+.book-shell { flex: 1; min-height: 0; width: 100%; margin-inline: auto }
+.book-shell.inter,.book-shell.only { max-width: calc(var(--read-width) + 100px) }
+.book-rows {
+  height: 100%; overflow: auto; border-radius: 18px; border: 1px solid var(--pair-line);
+  background: var(--surface); min-width: 0;
+}
+.book-shell.image-view {
+  display: flex; direction: ltr; gap: 12px;
+}
+.image-view .book-rows { position: relative; flex: 1; min-height: 0 }
+.image-view .book-rows, .pdf-frame { overscroll-behavior: contain; scrollbar-gutter: stable }
+.pdf-frame {
+  width: 49%; height: 100%; overflow-y: auto; overflow-x: hidden;
+  background: var(--page); z-index: 1; border-radius: 12px;
+}
+.pdf-sheet { position: relative; width: 100%; margin-inline: auto; user-select: none }
+.pdf-sheet img { width: 100%; display: block }
+.pdf-sheet button.pdf-hit {
+  position: absolute; inset: 0; padding: 0; border: 0; pointer-events: none;
+  background: transparent; outline: none;
+}
+.pdf-hit span { position: absolute; pointer-events: auto; cursor: pointer; border-radius: 2px }
+.pdf-hit:focus-visible span { outline: 2px solid #5364cb }
+[data-mark="reading"] { --mark: 48 137 245 }
+[data-mark="running"] { --mark: 242 181 17 }
+.pdf-hit[data-mark]:not([data-mark=""]) span {
+  background: rgb(var(--mark) / .24); box-shadow: inset 0 -1px rgb(var(--mark) / .6);
+}
+.image-view .pair[data-mark]:not([data-mark=""]) {
+  background: rgb(var(--mark) / .1); box-shadow: inset -4px 0 rgb(var(--mark));
+}
+.pdf-boundary { position: absolute; pointer-events: none }
+.pdf-hit[data-mark="reading"] .pdf-boundary {
+  border-left: 4px solid #1266d6; transform: translateX(-6px);
+}
+.paragraph-reader .locate-running { border-color: #e4af33; font-size: 12px; padding: 2px 8px }
+.pair { border-bottom: 1px solid var(--pair-line); cursor: pointer; direction: rtl }
+.pair:last-child { border-bottom: none }
+.side .pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); direction: ltr }
+.pair > div { direction: rtl }
+.side .pair > div + div { border-left: 1px solid var(--pair-line) }
+.pair.heads { cursor: default; color: var(--muted); font-size: 13px }
+.heads > div { padding: 12px 26px }
+.cell { min-width: 0; padding: 17px 28px; overflow-wrap: anywhere }
+.pdf-table { grid-column: 1 / -1; overflow-x: auto }
+.pdf-table table { width: 100%; margin-top: 8px; border-collapse: collapse }
+.pdf-table table.reading-fa td { text-align: start }
+.pdf-table td { min-width: 5ch; border: 1px solid var(--pair-line); padding: 6px 10px; white-space: pre-wrap }
+.pdf-table tr:nth-child(even) { background: var(--pair-hint) }
+.cell > .reading-src, .cell > .reading-fa { max-width: var(--read-width); margin-inline: auto }
+.cell .reading-src { font-size: calc(var(--read-size) * .96); line-height: calc(var(--read-leading) - .1) }
+.cell .reading-fa { font-size: var(--read-size); line-height: calc(var(--read-leading) + .05) }
+.cell .heading { font-size: 24px; font-weight: 600 }
+.cell .reading-fa p:last-child { margin-bottom: 0 }
+.cell textarea { width: 100%; padding: 10px; background: var(--surface); border-radius: 10px; border: 1px solid var(--field) }
+.inter .destination { padding-top: 0 }
+.book-shell:not(.image-view) .pair:not(.heads,.active):hover { background: var(--pair-hint) }
+.pair.active,.pair.active:hover { background: var(--pair-wash); box-shadow: inset -4px 0 var(--pair-accent) }
+.pair:focus-visible { outline: 3px solid var(--pair-accent); outline-offset: -3px }
+.pair-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 8px; color: var(--pair-accent); font-size: 13px }
+.pair-tools button { font-size: 13px; border: none; padding: 5px 10px }
+.pair-tools button:hover:enabled { text-decoration: underline }
+@container (max-width: 760px) {
+  .side .pair { display: block }
+  .side .heads { display: none }
+  .cell { padding: 14px 18px }
+  .side .pair > div + div { border: none; padding-top: 0 }
+  .book-shell.image-view { flex-direction: column }
+  .pdf-frame { width: 100%; height: 40%; border-radius: 0 }
+}

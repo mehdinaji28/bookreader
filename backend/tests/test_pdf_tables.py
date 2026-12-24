@@ -1,0 +1,238 @@
+import json
+
+import fitz
+import pytest
+
+from pdf_fixtures import make_pdf
+from services.paragraph_prompt import select_context
+from services.progress import translation_progress
+from test_paragraphs import upload
+from test_paragraph_api import fake, rows, stream
+
+
+def grid(tmp_path, *, ruled=True, merged=False, multiline=False):
+    path = tmp_path / "grid.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=600, height=800)
+        page.insert_text((50, 60), "Table 1. Product data.")
+        if ruled:
+            for i in range(5):
+                page.draw_line((50, 100 + 36 * i), (500, 100 + 36 * i))
+            for j in range(4):
+                start = 136 if merged and j == 1 else 100
+                page.draw_line((50 + 150 * j, start), (50 + 150 * j, 244))
+        for i in range(4):
+            for j in range(3):
+                if merged and (i, j) == (0, 1):
+                    continue
+                page.insert_text((55 + 150 * j, 115 + 36 * i), f"Item {i}{j}", fontsize=12)
+        if multiline:
+            page.insert_text((55, 166), "second line", fontsize=12)
+        page.insert_text((50, 290), "A separate sentence follows.")
+        pdf.save(path)
+    return path
+
+
+@pytest.mark.parametrize("ruled", [True, False])
+def test_table_is_one_translation_unit(client, tmp_path, ruled, mock_ollama, monkeypatch):
+    from test_stream import TAGS
+    monkeypatch.setitem(TAGS, "models", [*TAGS["models"], {"name": "chosen"}])
+    key, doc = upload(client, grid(tmp_path, ruled=ruled))
+    url = f"/api/document/{key}"
+    before, row, after = client.get(url + "/page/1/paragraphs").json()["rows"]
+    assert before["source"] == "Table 1. Product data."
+    assert after["source"] == "A separate sentence follows."
+    assert row["block_kind"] == "table" and len(row["boxes"]) == 1
+    assert row["cells"] == [[f"Item {i}{j}" for j in range(3)] for i in range(4)]
+    index = doc["paragraph_index"]
+    a, table, b = index.page(1)
+    assert select_context(a, (None, table)) == select_context(b, (table, None)) == ("", "")
+    assert translation_progress(index, doc["paragraphs"].repo, "fa")[:2] == (0, 3)
+    values = {f"r{i}c{j}": f"مورد {i}{j}" for i in reversed(range(4)) for j in range(3)}
+    seen = fake(mock_ollama, {"response": json.dumps(values), "done": True})
+    for _ in range(2):
+        events = stream(client, url, paragraph_id=table.paragraph_id, model="chosen")
+        assert events[-1]["type"] == "done"
+        assert events[-2]["entry"]["translated_cells"][1][2] == "مورد 12"
+    payload, = [json.loads(r.content) for r in seen if r.url.path == "/api/generate"]
+    assert payload["model"] == "chosen"
+    assert set(payload["format"]["required"]) == set(values)
+    assert translation_progress(index, doc["paragraphs"].repo, "fa")[:2] == (1, 3)
+
+
+@pytest.mark.parametrize("merged,ruled", [(True, True), (False, False), (False, True)])
+def test_multiline_and_merged_cells(client, tmp_path, merged, ruled, mock_ollama):
+    key, _ = upload(client, grid(tmp_path, ruled=ruled, merged=merged, multiline=True))
+    _, row, _ = client.get(f"/api/document/{key}/page/1/paragraphs").json()["rows"]
+    assert row["block_kind"] == "table"
+    assert row["source"].count("second line") == 1
+    assert row["translatable"]
+    assert row["cells"][1][0].splitlines() == ["Item 10", "second line"]
+    assert row["estimated_grid"] == (not ruled)
+    if merged:
+        assert row["spans"] == {"r0c0": [1, 2], "r0c1": [0, 0]}
+    values = {f"r{i}c{j}": f"مورد {i}{j}" for i in range(4) for j in range(3)
+              if not (merged and (i, j) == (0, 1))}
+    values["r1c0"] += "\nخط دوم"
+    fake(mock_ollama, {"response": json.dumps(values), "done": True})
+    events = stream(client, f"/api/document/{key}", paragraph_id=row["paragraph_id"])
+    assert events[-1]["type"] == "done"
+    result = rows(client, f"/api/document/{key}")[1]
+    assert result["translated_cells"][1][0] == "مورد 10\nخط دوم"
+    assert result["translated_cells"][0][2] == "مورد 02"
+    if merged:
+        assert result["translated_cells"][0][1] == ""
+
+
+def test_two_prose_columns_are_not_a_table(client, tmp_path):
+    lines = [(x, y, "This is a full line of narrative text.")
+             for y in range(100, 200, 18) for x in (40, 310)]
+    key, _ = upload(client, make_pdf(tmp_path, [lines]))
+    rows = client.get(f"/api/document/{key}/page/1/paragraphs").json()["rows"]
+    assert all(row["block_kind"] != "table" for row in rows)
+
+
+def test_vertical_merge_keeps_following_column(client, tmp_path):
+    path = tmp_path / "vertical.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for x in (50, 200, 350):
+            page.draw_line((x, 100), (x, 208))
+        for y in (100, 136, 172, 208):
+            page.draw_line((200 if y == 172 else 50, y), (350, y))
+        for x, y, value in [(55, 120, "Group"), (205, 120, "Size"), (55, 156, "Sample"),
+                            (205, 156, "Small"), (205, 192, "Large")]:
+            page.insert_text((x, y), value)
+        pdf.save(path)
+    key, _ = upload(client, path)
+    row, = rows(client, f"/api/document/{key}")
+    assert row["spans"] == {"r1c0": [2, 1], "r2c0": [0, 0]}
+    assert row["cells"][2] == ["", "Large"]
+
+
+def test_incomplete_borderless_row_preserves_gap(client, tmp_path):
+    path = make_pdf(tmp_path, [[(40 + j * 130, 100 + i * 27, f"Value {i}{j}")
+                                for i in range(4) for j in range(3) if (i, j) != (2, 1)]])
+    key, _ = upload(client, path)
+    row, = rows(client, f"/api/document/{key}")
+    assert row["estimated_grid"] and row["translatable"]
+    assert row["cells"][2] == ["Value 20", "", "Value 22"]
+
+
+def test_recover_text_when_grid_extraction_is_lossy(client, tmp_path, monkeypatch):
+    path = grid(tmp_path)
+    with fitz.open(path) as pdf:
+        table_type = type(pdf[0].find_tables().tables[0])
+    monkeypatch.setattr(table_type, "extract", lambda self: [["Incomplete"]])
+    key, _ = upload(client, path)
+    _, row, _ = rows(client, f"/api/document/{key}")
+    assert row["estimated_grid"] and row["translatable"]
+    assert row["cells"] == [[f"Item {i}{j}" for j in range(3)] for i in range(4)]
+
+
+def test_small_borderless_table_with_numeric_data(client, tmp_path):
+    path = make_pdf(tmp_path, [[(40, 100, "Model"), (240, 100, "Accuracy"),
+                               (40, 122, "Baseline"), (240, 122, "92%")]])
+    key, _ = upload(client, path)
+    row, = client.get(f"/api/document/{key}/page/1/paragraphs").json()["rows"]
+    assert row["cells"] == [["Model", "Accuracy"], ["Baseline", "92%"]]
+
+
+def test_page_translation_retains_quantities_and_previous_table(client, tmp_path, mock_ollama):
+    path = make_pdf(tmp_path, [[(40, 100, "Model"), (200, 100, "Size"), (360, 100, "Accuracy"),
+                               (40, 122, "Small"), (200, 122, "7B"), (360, 122, "92%")]])
+    key, _ = upload(client, path)
+    url = f"/api/document/{key}"
+    values = {"r0c0": "مدل", "r0c1": "اندازه", "r0c2": "دقت", "r1c0": "کوچک"}
+    seen = fake(mock_ollama, {"response": json.dumps(values), "done": True})
+    assert stream(client, url, page=1)[-1]["type"] == "done"
+    payload, = [json.loads(r.content) for r in seen if r.url.path == "/api/generate"]
+    assert "7B" not in payload["prompt"] and "92%" not in payload["prompt"]
+    row, = rows(client, url)
+    assert row["translated_cells"] == [["مدل", "اندازه", "دقت"], ["کوچک", "7B", "92%"]]
+    assert row["cells"][1][0] == "Small"
+    fake(mock_ollama, {"response": "{}", "done": True})
+    assert stream(client, url, page=1, action="restart")[-1]["type"] == "error"
+    assert rows(client, url)[0]["translated_cells"] == row["translated_cells"]
+
+
+@pytest.mark.parametrize("response", [
+    '{}', '{"r0c0":"x","r0c1":"y"}', '{"r0c0":"x 12","r0c0":"x 12"}',
+    '{"r0c0":"x 13"}', '{"r0c0":null}', '{"r0c0":""}', 'not json',
+])
+def test_reject_invalid_cell_translations(response):
+    from services.table_translation import validate_cells
+    from services.ollama_service import OllamaError
+    with pytest.raises(OllamaError):
+        validate_cells(response, {"r0c0": "Item 12"})
+
+
+@pytest.mark.parametrize("localized", ["۱۲٫۵٪", "١٢٫٥ ٪", "12.5 %"])
+def test_equivalent_number_formats_keep_original(localized):
+    from services.table_translation import validate_cells
+    raw = json.dumps({"r0c0": "رشد " + localized})
+    assert validate_cells(raw, {"r0c0": "Growth 12.5%"}) == {"r0c0": "رشد 12.5%"}
+
+
+def test_repair_only_invalid_cells_with_numbers_locked(client, tmp_path, monkeypatch):
+    from services import ollama_service
+    path = make_pdf(tmp_path, [[(40, 100, "Model"), (240, 100, "Accuracy"),
+                               (40, 122, "Group 12"), (240, 122, "92%")]])
+    key, _ = upload(client, path)
+    calls = []
+
+    async def resolve(model):
+        return "selected"
+
+    async def generate(text, language, model, *, usage, background, table_keys):
+        calls.append(json.loads(text))
+        usage.finish({"done_reason": "stop"})
+        if len(calls) == 1:
+            yield json.dumps({"r0c0": "مدل", "r1c0": "گروه 13"})
+        else:
+            yield json.dumps({"r0c1": "دقت", "r1c0s0": "گروه"})
+
+    monkeypatch.setattr(ollama_service, "_resolve_model", resolve)
+    monkeypatch.setattr(ollama_service, "stream_translate", generate)
+    events = stream(client, f"/api/document/{key}", page=1)
+    assert calls == [{"r0c0": "Model", "r0c1": "Accuracy", "r1c0": "Group 12"},
+                     {"r0c1": "Accuracy", "r1c0s0": "Group"}]
+    assert events[-1]["type"] == "done"
+    assert events[-2]["entry"]["translated_cells"] == [["مدل", "دقت"], ["گروه 12", "92%"]]
+
+
+def test_persistent_empty_cell_identifies_position(client, tmp_path, mock_ollama):
+    path = make_pdf(tmp_path, [[(40, 100, "Model"), (240, 100, "Accuracy"),
+                               (40, 122, "Baseline"), (240, 122, "92%")]])
+    key, _ = upload(client, path)
+    url = f"/api/document/{key}"
+    seen = fake(mock_ollama, {"response": "{}", "done": True})
+    events = stream(client, url, page=1)
+    assert events[-1]["type"] == "error"
+    assert "سطر 1، ستون 1" in events[-1]["message"]
+    assert len([r for r in seen if r.url.path == "/api/generate"]) == 2
+    assert rows(client, url)[0]["translated_cells"] is None
+
+
+def test_output_limit_retries_groups_as_one_table(client, tmp_path, monkeypatch):
+    from services import ollama_service
+    path = make_pdf(tmp_path, [[(40, 100, "Model"), (240, 100, "Accuracy"),
+                               (40, 122, "Baseline"), (240, 122, "92%")]])
+    key, _ = upload(client, path)
+    calls = []
+
+    async def resolve(model):
+        return "selected"
+
+    async def generate(text, language, model, *, usage, background, table_keys):
+        calls.append(table_keys)
+        usage.finish({"done_reason": "length" if len(calls) == 1 else "stop"})
+        yield '{"partial":' if len(calls) == 1 else json.dumps(
+            {k: "translated " + value for k, value in json.loads(text).items()})
+
+    monkeypatch.setattr(ollama_service, "_resolve_model", resolve)
+    monkeypatch.setattr(ollama_service, "stream_translate", generate)
+    events = stream(client, f"/api/document/{key}", page=1)
+    assert [event["type"] for event in events] == ["job", "start", "paragraph_done", "done"]
+    assert calls == [["r0c0", "r0c1", "r1c0"], ["r0c0"], ["r0c1", "r1c0"]]
+    assert events[-2]["entry"]["translated_cells"][1] == ["translated Baseline", "92%"]

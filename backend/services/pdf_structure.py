@@ -28,6 +28,10 @@ class PDFLine:
 class PDFBlock:
     lines: list[PDFLine]
     kind: str = "body"
+    table_bounds: Box | None = None
+    cells: list[list[str]] | None = None
+    table_spans: dict[str, tuple[int, int]] = field(default_factory=dict)
+    estimated_grid: bool = False
     clean_text: str = field(init=False)
 
     def __post_init__(self):
@@ -52,6 +56,28 @@ class PDFPage:
     raw_text: str
     continues_from_previous: Source | None = None
     continues_to_next: Source | None = None
+    rotation: int = 0
+
+    def line_boxes(self, block_index):
+        """Normalized line edges in the rendered (rotated) page."""
+        def point(x, y):
+            x = min(1, max(0, x / self.width))
+            y = min(1, max(0, y / self.height))
+            if self.rotation == 90:
+                return 1 - y, x
+            if self.rotation == 180:
+                return 1 - x, 1 - y
+            if self.rotation == 270:
+                return y, 1 - x
+            return x, y
+
+        block = self.blocks[block_index]
+        boxes = [block.table_bounds] if block.table_bounds else (line.bbox for line in block.lines)
+        for left, top, right, bottom in boxes:
+            x, y = point(left, top)
+            u, v = point(right, bottom)
+            if x != u and y != v:
+                yield [min(x, u), min(y, v), max(x, u), max(y, v)]
 
     @property
     def visible_indices(self):
@@ -88,4 +114,4 @@ def extract(page: fitz.Page) -> PDFPage:
         if lines:
             blocks.append(PDFBlock(lines))
     return PDFPage(number, data["width"], data["height"], blocks,
-                   text_page.extractText().strip())
+                   text_page.extractText().strip(), rotation=page.rotation)
