@@ -2,13 +2,15 @@
 Local Translate Tool - Backend API
 ابزار ترجمه لوکال با Ollama
 """
+import asyncio
 import json
+import hashlib
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, aclosing
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
@@ -17,8 +19,14 @@ import config
 from models.schemas import (
     TranslateRequest, RefineRequest, ChatRequest,
     TranslateResponse, ChatResponse, DocumentInfo,
+    ParagraphRequest, VersionRequest, ReadingPosition,
 )
 from services import ollama_service, pdf_service, docx_service, epub_service
+from services.paragraph_index import ParagraphIndex
+from services.translation_manager import TranslationManager
+from services.translation_repository import MemoryRepository
+from services.paragraph_translation import ParagraphTranslation
+from services.progress import ReadingProgress
 
 # ─── App Setup ────────────────────────────────────────────────
 
@@ -97,11 +105,24 @@ async def upload_document(file: UploadFile = File(...)):
     # استخراج اطلاعات سند
     try:
         info = await run_in_threadpool(_read_document, str(save_path), ext)
+        index = await run_in_threadpool(
+            ParagraphIndex, saved, info["total_pages"], virtual=info.pop("virtual", None),
+            path=str(save_path) if ext == ".pdf" else None,
+            profile=info.get("profile"), cache=info.get("page_cache"),
+        )
     except Exception as e:
         save_path.unlink(missing_ok=True)
         raise HTTPException(500, f"Error reading file: {e}")
 
+    repository = MemoryRepository()
+    manager = TranslationManager(repository)
     documents[doc_id] = {
+        "translations": repository,
+        "translation_manager": manager,
+        "reader": ReadingProgress(index),
+        "paragraphs": ParagraphTranslation(index, manager),
+        "document_fingerprint": saved,
+        "paragraph_index": index,
         "path": str(save_path),
         "filename": file.filename,
         "type": ext.lstrip("."),
@@ -116,19 +137,21 @@ async def upload_document(file: UploadFile = File(...)):
     )
 
 
-def _save_upload(source, save_path: Path) -> bool:
-    """Copy the upload to disk in 1 MB chunks. False (and no file) if it is too large."""
+def _save_upload(source, save_path: Path) -> str | None:
+    """Hash while copying. Oversized files leave no file or fingerprint."""
+    digest = hashlib.sha256()
     written = 0
     with open(save_path, "wb") as f:
         while chunk := source.read(1024 * 1024):
             written += len(chunk)
             if written > MAX_UPLOAD_BYTES:
                 break
+            digest.update(chunk)
             f.write(chunk)
     if written > MAX_UPLOAD_BYTES:
         save_path.unlink(missing_ok=True)
-        return False
-    return True
+        return None
+    return digest.hexdigest()
 
 
 def _read_document(path: str, ext: str) -> dict:
@@ -140,10 +163,10 @@ def _read_document(path: str, ext: str) -> dict:
     if ext == ".pdf":
         return {**pdf_service.get_pdf_info(path), "page_cache": pdf_service.PageCache()}
     if ext == ".docx":
-        pages = docx_service.load_docx_pages(path)
+        virtual = docx_service.read_docx(path)
     else:
-        pages = epub_service.load_epub_pages(path)
-    return {"total_pages": len(pages), "pages": pages}
+        virtual = epub_service.read_epub(path)
+    return {"total_pages": len(virtual.pages), "pages": virtual.pages, "virtual": virtual}
 
 
 # ─── 4.3  Document Info ──────────────────────────────────────
@@ -182,7 +205,9 @@ async def delete_document(doc_id: str):
         raise HTTPException(
             409, f"فایل الان قابل حذف نیست (شاید هنوز در حال خواندن است). کمی بعد دوباره امتحان کنید. ({e})"
         )
-    documents.pop(doc_id, None)
+    removed = documents.pop(doc_id, None)
+    if removed and "paragraphs" in removed:
+        removed["paragraphs"].close()
     return {"deleted": doc_id}
 
 
@@ -193,6 +218,8 @@ def _delete_file(path: Path, doc: dict | None):
             doc["page_cache"].clear()
     else:
         path.unlink(missing_ok=True)
+    if doc and "paragraph_index" in doc:
+        doc["paragraph_index"].close()
 
 
 def _upload_path(doc_id: str) -> Path | None:
@@ -251,6 +278,98 @@ def _read_page(doc: dict, page_num: int, text_only: bool) -> dict:
 
 # ─── 4.5  Translate ──────────────────────────────────────────
 
+def _session(doc_id):
+    if doc_id not in documents:
+        raise HTTPException(404, "سند پیدا نشد.")
+    return documents[doc_id]
+
+
+async def _paragraph_target(service, language, page=None, pid=None):
+    if language not in ollama_service.SUPPORTED_LANGUAGES or (page is None) == (pid is None):
+        raise HTTPException(422, "زبان، بند یا شمارهٔ صفحه معتبر نیست.")
+    try:
+        if pid is not None:
+            return (await run_in_threadpool(service.index.get, pid),)
+        return await run_in_threadpool(service.index.page, page)
+    except KeyError:
+        raise HTTPException(404, "بند در این سند پیدا نشد.")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/document/{doc_id}/page/{page_num}/paragraphs")
+async def paragraph_rows(doc_id: str, page_num: int, target_lang: str = "fa"):
+    doc = _session(doc_id)
+    service = doc["paragraphs"]
+    paragraphs = await _paragraph_target(service, target_lang, page=page_num)
+    if doc["type"] == "pdf":
+        structure = await run_in_threadpool(
+            pdf_service.read_structure, doc["path"], page_num, doc["profile"], doc["page_cache"]
+        )
+        rows = service.rows(page_num, paragraphs, target_lang, structure.clean_text)
+        for row, paragraph in zip(rows, paragraphs, strict=True):
+            if paragraph.kind == "table":
+                block = structure.blocks[paragraph.sources[0].block]
+                row["spans"] = block.table_spans
+                row["estimated_grid"] = block.estimated_grid
+                row["cells"] = paragraph.cells
+                row["translatable"] = paragraph.translatable
+            row["boxes"] = [
+                box for source in paragraph.sources if source.page == page_num
+                for box in structure.line_boxes(source.block)
+            ]
+    else:
+        physical = await run_in_threadpool(_read_page, doc, page_num, True)
+        rows = service.rows(page_num, paragraphs, target_lang, physical["text"])
+    return {"page": page_num, "rows": rows}
+
+
+@app.post("/api/document/{doc_id}/position")
+async def record_position(doc_id: str, position: ReadingPosition):
+    reader = _session(doc_id)["reader"]
+    try:
+        await run_in_threadpool(reader.visit, position.page, position.paragraph_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"last_page": reader.last_page, "last_paragraph": reader.last_paragraph}
+
+
+@app.post("/api/document/{doc_id}/translate/stream")
+async def paragraph_stream(doc_id: str, req: ParagraphRequest):
+    service = _session(doc_id)["paragraphs"]
+    targets = await _paragraph_target(service, req.target_lang, req.page, req.paragraph_id)
+
+    async def generate():
+        async with aclosing(service.stream(targets, req)) as events:
+            async for event in events:
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(generate(), media_type="application/x-ndjson")
+
+
+@app.post("/api/document/{doc_id}/jobs/{job_id}/stop")
+async def stop_job(doc_id: str, job_id: str):
+    service = _session(doc_id)["paragraphs"]
+    job = service.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "کار فعالی با این شناسه پیدا نشد.")
+    service.stop(job)
+    return {"job_id": job_id}
+
+
+@app.post("/api/document/{doc_id}/paragraphs/{paragraph_id}/versions")
+async def change_version(doc_id: str, paragraph_id: str, req: VersionRequest, request: Request):
+    service = _session(doc_id)["paragraphs"]
+    p, = await _paragraph_target(service, req.target_lang, pid=paragraph_id)
+    with ollama_errors("ویرایش"):
+        try:
+            return await service.change(p, req, request.is_disconnected)
+        except asyncio.CancelledError:
+            raise HTTPException(409, "روان‌سازی لغو شد.")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+
+
 @app.post("/api/translate", response_model=TranslateResponse)
 async def translate(req: TranslateRequest):
     """ترجمه یک متن"""
@@ -300,6 +419,7 @@ async def translate_stream(req: TranslateRequest):
                 prev_context=req.prev_context or "",
                 next_context=req.next_context or "",
                 partial=req.partial or "",
+                background=req.background,
             ):
                 yield event(type="token", text=token)
         except (httpx.ConnectError, ollama_service.OllamaUnavailable):

@@ -87,6 +87,7 @@ export async function streamTranslateText({
   prevContext = '',
   nextContext = '',
   partial,
+  background = false,
   onChunk,
   signal,
 }) {
@@ -124,6 +125,7 @@ export async function streamTranslateText({
         prev_context: prevContext,
         next_context: nextContext,
         partial,
+        background,
       }),
       signal: controller.signal,
     });
@@ -234,4 +236,69 @@ export async function getModels() {
 export async function getLanguages() {
   const { data } = await API.get('/languages');
   return data.languages;
+}
+
+export async function getParagraphs(docId, page, language, signal) {
+  const { data } = await API.get(`/document/${docId}/page/${page}/paragraphs`, {
+    signal, params: { target_lang: language },
+  });
+  return data.rows;
+}
+
+export function recordPosition(docId, page, paragraphId, signal) {
+  return API.post(`/document/${docId}/position`, { page, paragraph_id: paragraphId }, { signal });
+}
+
+export async function changeVersion(docId, id, body, signal) {
+  const { data } = await API.post(`/document/${docId}/paragraphs/${id}/versions`, body,
+    { signal, timeout: TIMEOUTS.generate });
+  return data;
+}
+
+export function stopParagraphJob(docId, jobId) {
+  return API.post(`/document/${docId}/jobs/${jobId}/stop`);
+}
+
+export async function streamParagraphs(docId, body, signal, receive) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal.aborted) abort();
+  signal.addEventListener('abort', abort);
+  let timer;
+  const reset = () => {
+    clearTimeout(timer);
+    timer = setTimeout(abort, TIMEOUTS.streamSilence);
+  };
+  reset();
+  try {
+    const response = await fetch(`/api/document/${docId}/translate/stream`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: controller.signal,
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(typeof problem.detail === 'string' ? problem.detail : 'شروع ترجمه ممکن نشد.');
+    }
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('ارتباط پیش از پایان ترجمه قطع شد.');
+      reset();
+      const lines = (buffer + value).split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        receive(event);
+        if (['done', 'error', 'stopped'].includes(event.type)) return event;
+      }
+    }
+  } catch (error) {
+    if (controller.signal.aborted && !signal.aborted) throw new Error('زمان پاسخ مدل تمام شد.');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+  }
 }

@@ -1,0 +1,146 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { changeVersion, getParagraphs, streamParagraphs, stopParagraphJob, errorMessage } from '../services/api';
+
+export const translatable = row => row.block_kind === 'table'
+  ? row.translatable === true : !['code', 'protected'].includes(row.block_kind);
+
+// One instance per open document and language. Page changes keep the active stream.
+export default function useParagraphs({ docId, language, page, totalPages, model, paused, preload }) {
+  const [snapshot, setSnapshot] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState('');
+  const [reload, setReload] = useState(0);
+  const current = useRef(null);
+  const scheduled = useRef(new Set());
+  const rows = snapshot?.page === page ? snapshot.rows : [];
+  const targets = rows.filter(translatable);
+  const count = targets.filter(r => r.text).length;
+  const complete = targets.length > 0 && count === targets.length;
+  const refresh = () => setReload(x => x + 1);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getParagraphs(docId, page, language, controller.signal).then(result => {
+      if (!controller.signal.aborted) setSnapshot({ page, rows: result });
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+    });
+    return () => controller.abort();
+  }, [docId, page, language, reload]);
+
+  const patch = (id, fields) => setSnapshot(old => old && ({
+    ...old, rows: old.rows.map(r => r.paragraph_id === id ? { ...r, ...fields } : r),
+  }));
+
+  const stop = useCallback(() => {
+    const work = current.current;
+    if (!work) return;
+    if (work.job && !work.stopping) {
+      work.stopping = true;
+      stopParagraphJob(docId, work.job).catch(() => work.controller.abort());
+    } else if (!work.job) work.controller.abort();
+  }, [docId]);
+
+  useEffect(() => () => {
+    current.current?.controller.abort();
+    current.current = null;
+  }, []);
+
+  const yieldBackground = useCallback(async () => {
+    const work = current.current;
+    if (work?.background) {
+      stop();
+      await work.finished;
+    }
+  }, [stop]);
+
+  const translate = useCallback(async (number, id, action = 'resume', background = false) => {
+    if (!background) await yieldBackground();
+    if (current.current) return;
+    const controller = new AbortController();
+    const work = { number, background, controller, id };
+    work.finished = new Promise(resolve => { work.finish = resolve; });
+    current.current = work;
+    setBusy({ ...work });
+    setError('');
+    try {
+      const result = await streamParagraphs(docId, {
+        ...(id ? { paragraph_id: id } : { page: number }),
+        target_lang: language, model, action, background,
+      }, controller.signal, event => {
+        if (controller.signal.aborted) return;
+        work.job = event.job_id;
+        const pid = event.paragraph_id;
+        if (event.type === 'start') {
+          work.id = pid;
+          setBusy({ ...work });
+        }
+        if (pid && event.entry) patch(pid, event.entry);
+        if (event.type === 'token') patch(pid, { partial: event.partial, state: 'translating' });
+      });
+      if (result.type === 'error') setError(result.message);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+    } finally {
+      work.finish();
+      if (current.current === work) {
+        current.current = null;
+        setBusy(null);
+        refresh();
+      }
+    }
+  }, [docId, language, model, yieldBackground]);
+
+  useEffect(() => {
+    const work = current.current;
+    if (work?.background && (!preload || paused || ![page, page + 1].includes(work.number))) {
+      scheduled.current.delete(work.number);
+      stop();
+    }
+    const next = page + 1;
+    if (!preload || paused || !complete || busy || next > totalPages || scheduled.current.has(next)) return;
+    const controller = new AbortController();
+    getParagraphs(docId, next, language, controller.signal).then(result => {
+      if (controller.signal.aborted || current.current) return;
+      scheduled.current.add(next);
+      if (result.some(r => translatable(r) && !r.text && r.state === 'pending')) {
+        translate(next, null, 'start', true);
+      }
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+    });
+    return () => controller.abort();
+  }, [docId, language, page, totalPages, paused, complete, busy, preload, translate, stop]);
+
+  const change = async (row, action, text) => {
+    await yieldBackground();
+    if (current.current) return false;
+    const controller = new AbortController();
+    const work = { controller, id: row.paragraph_id, number: page, action };
+    current.current = work;
+    setBusy(work);
+    setError('');
+    try {
+      const entry = await changeVersion(docId, work.id, {
+        action, text, revision: row.revision, target_lang: language, model,
+      }, controller.signal);
+      patch(work.id, entry);
+      return entry;
+    } catch (err) {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+      refresh();
+      return false;
+    } finally {
+      if (current.current === work) {
+        current.current = null;
+        setBusy(null);
+      }
+    }
+  };
+
+  const away = busy?.background && busy.number !== page;
+  return { rows, targets, count, complete, busy: away ? null : busy,
+    prefetching: away ? busy.number : null, error, stop, change,
+    ready: snapshot?.page === page, retry: () => { setError(''); refresh(); },
+    translate: (id, action) => translate(page, id, action) };
+}

@@ -1,5 +1,27 @@
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, Literal
+
+
+class ReadingPosition(BaseModel):
+    page: int
+    paragraph_id: str | None = None
+
+
+class ParagraphRequest(BaseModel):
+    page: int | None = None
+    paragraph_id: str | None = None
+    target_lang: str = "fa"
+    model: str | None = None
+    action: Literal["start", "resume", "restart"] = "start"
+    background: bool = False
+
+
+class VersionRequest(BaseModel):
+    target_lang: str = "fa"
+    model: str | None = None
+    action: Literal["edit", "refine", "undo"]
+    revision: int
+    text: str = ""
 
 class TranslateRequest(BaseModel):
     text: str
@@ -9,6 +31,7 @@ class TranslateRequest(BaseModel):
     prev_context: Optional[str] = None
     next_context: Optional[str] = None
     partial: Optional[str] = None
+    background: bool = False
 
 class RefineRequest(BaseModel):
     original_text: str

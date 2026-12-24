@@ -1,0 +1,128 @@
+"""Translate addressed text cells and commit only a complete, validated grid."""
+import json
+import re
+
+from . import ollama_service as ollama
+from .paragraphs import QUANTITY, text_cells
+from .translation_repository import Version
+
+
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬٪−", "01234567890123456789.,%-")
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        result[key] = value if key not in result else None
+    return result
+
+
+def _normalize(number):
+    compact = "".join(number.translate(_DIGITS).split())
+    # Compare .5 and 0.5 equally, without changing the saved source spelling.
+    return re.sub(r"^([+-]?)\.", r"\g<1>0.", compact)
+
+
+class CellError(ollama.OllamaError):
+    def __init__(self, message, valid):
+        super().__init__(message)
+        self.valid = valid
+
+
+def validate_cells(raw, source):
+    raw = raw.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.I | re.S)
+    if fenced:
+        raw = fenced[1]
+    try:
+        translated = json.loads(raw, object_pairs_hook=_unique)
+    except ValueError as exc:
+        raise CellError("پاسخ مدل برای جدول، JSON معتبر نیست.", {}) from exc
+    if not isinstance(translated, dict) or translated.keys() - source.keys():
+        raise CellError("شناسه‌های پاسخ مدل با سلول‌های جدول مطابقت ندارند.", {})
+    valid = {}
+    errors = []
+    for key, original in source.items():
+        value = translated.get(key)
+        if not isinstance(value, str) or not value.strip():
+            errors.append((key, "پاسخ سلول خالی، تکراری یا نامعتبر است"))
+            continue
+        if (any(c.isalpha() for c in QUANTITY.sub("", original))
+                and not any(c.isalpha() for c in QUANTITY.sub("", value))):
+            errors.append((key, "مدل متن سلول را حذف کرد"))
+            continue
+        numbers = QUANTITY.findall(original)
+        if list(map(_normalize, numbers)) != list(map(_normalize, QUANTITY.findall(value))):
+            errors.append((key, "مدل مقدار عددی یا واحد سلول را تغییر داد"))
+            continue
+        originals = iter(numbers)
+        valid[key] = QUANTITY.sub(lambda _: next(originals), value.strip())
+    if errors:
+        key, reason = errors[0]
+        r, c = re.match(r"r(\d+)c(\d+)", key).groups()
+        raise CellError(f"جدول، سطر {int(r)+1}، ستون {int(c)+1}، {reason}.", valid)
+    return valid
+
+
+def _repair_inputs(source):
+    """Keep numeric runs outside the repair request."""
+    fragments = {}
+    templates = {}
+    for key, value in source.items():
+        parts = re.split(f"({QUANTITY.pattern})", value)
+        for i in range(0, len(parts), 2):
+            part = parts[i]
+            if not any(ch.isalpha() for ch in part):
+                continue
+            name = key if len(parts) == 1 else f"{key}s{i // 2}"
+            fragments[name] = part.strip()
+            parts[i] = (part[:len(part) - len(part.lstrip())], name, part[len(part.rstrip()):])
+        templates[key] = parts
+    return fragments, templates
+
+
+async def translate_table(grid, language, model, background):
+    model = await ollama._resolve_model(model)
+
+    async def batch(items, *, repair=True):
+        source = dict(items)
+        usage = ollama.GenerationUsage()
+        parts = [part async for part in ollama.stream_translate(
+            json.dumps(source, ensure_ascii=False), language, model,
+            usage=usage, background=background, table_keys=list(source),
+        )]
+        # Only retry smaller groups if the model actually hit its output limit.
+        if usage.done_reason == "length" and len(items) > 1:
+            mid = len(items) // 2
+            return await batch(items[:mid], repair=repair) | await batch(items[mid:], repair=repair)
+        raw = "".join(parts)
+        ollama.validate_generation(usage.done, usage.done_reason, raw)
+        try:
+            return validate_cells(raw, source)
+        except CellError as error:
+            if not repair:
+                raise
+            values = error.valid
+        pending = {key: value for key, value in source.items() if key not in values}
+        fragments, templates = _repair_inputs(pending)
+        # One bounded repair pass. Never publish partial cells or model JSON.
+        retry = list(fragments.items())
+        if not values and len(retry) > 1:
+            mid = len(retry) // 2
+            fixed = await batch(retry[:mid], repair=False) | await batch(retry[mid:], repair=False)
+        else:
+            fixed = await batch(retry, repair=False)
+        for key, parts in templates.items():
+            values[key] = "".join(
+                part if isinstance(part, str) else part[0] + fixed[part[1]] + part[2]
+                for part in parts
+            )
+        return validate_cells(json.dumps(values), source)
+
+    values = await batch(list(text_cells(grid)))
+    cells = tuple(tuple(values.get(f"r{r}c{c}", value) for c, value in enumerate(row))
+                  for r, row in enumerate(grid))
+    text = "\n".join("\t".join(cell.replace("\n", " ").replace("\t", " ") for cell in row)
+                     for row in cells)
+    return Version(text, model=model, prompt_version="table-v2", cells=cells,
+                   settings=(("num_ctx", str(ollama.NUM_CTX)),))
