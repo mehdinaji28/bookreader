@@ -1,21 +1,23 @@
 import { FiAlertTriangle, FiX } from 'react-icons/fi';
 
-// A red bar under the toolbar. Errors appear here, never inside the translation.
+// Document-level errors (upload, delete, model list) appear here, under the header.
+// Translation, refine and chat errors appear inside their own pane instead.
 export default function ErrorBar({ message, onClose }) {
   if (!message) return null;
   return (
     <div
       role="alert"
-      className="flex items-start gap-2 px-5 py-2 text-xs text-red-800 bg-red-50 border-b border-red-200 dark:text-red-200 dark:bg-red-900/40 dark:border-red-800"
+      className="flex items-start gap-2.5 px-5 py-2.5 text-[13px] leading-[1.8] text-danger-ink bg-danger-soft border-b border-danger-line"
     >
-      <FiAlertTriangle size={14} className="mt-0.5 flex-shrink-0" />
+      <FiAlertTriangle size={16} className="mt-1 shrink-0 text-danger" aria-hidden="true" />
       <span className="flex-1 whitespace-pre-wrap">{message}</span>
       <button
+        type="button"
         onClick={onClose}
-        className="p-0.5 rounded hover:bg-red-100 dark:hover:bg-red-800/60"
-        title="بستن"
+        aria-label="بستن پیام خطا"
+        className="w-8 h-8 -my-1 rounded-lg flex items-center justify-center text-danger hover:bg-surface"
       >
-        <FiX size={14} />
+        <FiX size={15} aria-hidden="true" />
       </button>
     </div>
   );

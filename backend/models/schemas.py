@@ -8,6 +8,7 @@ class TranslateRequest(BaseModel):
     model: Optional[str] = None  # None: DEFAULT_MODEL from backend/.env
     prev_context: Optional[str] = None
     next_context: Optional[str] = None
+    partial: Optional[str] = None
 
 class RefineRequest(BaseModel):
     original_text: str
