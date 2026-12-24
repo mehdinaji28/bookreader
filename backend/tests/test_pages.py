@@ -118,8 +118,60 @@ def get_page(client, doc_id, number=1, text_only=True):
 def assert_page_text(client, doc_id, number, expected):
     normal = get_page(client, doc_id, number, text_only=False)
     text_only = get_page(client, doc_id, number, text_only=True)
+    assert normal["page"] == text_only["page"] == number
     assert normal["text"] == text_only["text"]
     assert normal["text"].split() == expected.split()
+
+
+@pytest.mark.parametrize("values", [(51, 52, 53), (542, 720, 381)])
+@pytest.mark.parametrize("value_x", [300, 540])
+def test_preserves_two_cell_totals_above_folios(client, tmp_path, values, value_x):
+    from pdf_fixtures import make_pdf
+
+    doc_id = upload_path(client, make_pdf(tmp_path, [
+        [(40, 150, f"Report {n}"), (40, 750, "Total"), (value_x, 750, str(value)),
+         (540, 780, str(n))]
+        for n, value in enumerate(values, 1)
+    ]))
+    for n, value in enumerate(values, 1):
+        assert_page_text(client, doc_id, n, f"Report {n} Total {value}")
+
+
+@pytest.mark.parametrize("x,y", [(300, 775), (540, 750), (540, 780)])
+def test_keeps_labeled_values_without_clear_folio(client, tmp_path, x, y):
+    from pdf_fixtures import make_pdf
+
+    doc_id = upload_path(client, make_pdf(tmp_path, [
+        [(40, 150, "Report"), (40, y, "Balance"), (x, y, str(n + 50))]
+        for n in range(1, 4)
+    ]))
+    for n in range(1, 4):
+        assert_page_text(client, doc_id, n, f"Report Balance {n + 50}")
+
+
+@pytest.mark.parametrize("size,font", [(22, "hebo"), (22, "helv"), (12, "hebo")])
+def test_preserves_numeric_year_headings(client, tmp_path, size, font):
+    from pdf_fixtures import make_pdf
+
+    doc_id = upload_path(client, make_pdf(tmp_path, [
+        [(40, 45, str(2020 + n), size, font), (40, 150, f"Report {n}"),
+         (540, 780, str(n))]
+        for n in range(1, 4)
+    ]))
+    for n in range(1, 4):
+        assert_page_text(client, doc_id, n, f"{2020 + n} Report {n}")
+
+
+@pytest.mark.parametrize("first_y", [780, 30])
+def test_keeps_ambiguous_folio_candidates(client, tmp_path, first_y):
+    from pdf_fixtures import make_pdf
+
+    doc_id = upload_path(client, make_pdf(tmp_path, [
+        [(40, 150, "Body"), (40, first_y, str(n + 50)), (540, 780, str(n))]
+        for n in range(1, 4)
+    ]))
+    for n in range(1, 4):
+        assert_page_text(client, doc_id, n, f"Body {n + 50} {n}")
 
 
 def test_preserves_sequential_totals_above_page_numbers(client, tmp_path):

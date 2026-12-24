@@ -41,7 +41,7 @@ def _margin_key(line, page: PDFPage, edge: str, baseline: int) -> Margin | None:
     return edge, baseline, round(line.font_size), " ".join(text.split())
 
 
-def _margin_keys(page):
+def _margin_keys(page, profile: Profile | None = None):
     keys, rows = {}, {}
     body_sizes = Counter()
     for block in page.blocks:
@@ -66,17 +66,68 @@ def _margin_keys(page):
             for line in sorted(row, key=lambda cell: cell.bbox[0])[1:-1]:
                 keys.pop(line, None)
 
-    # A separate folio anywhere on the page outweighs an apparent sequence
-    # inside a label. Apply the same exclusions at sampling and reading time.
-    has_folio = any(key[0].endswith("_number") for key in keys.values())
+    # Exclude prominent numeric titles before counting recurring patterns.
     body_size = body_sizes.most_common(1)[0][0] if body_sizes else None
-    return {
-        line: key for line, key in keys.items()
-        if not key[0].endswith("_mixed") or (
-            not has_folio and not line.is_bold
-            and (body_size is None or line.font_size < 1.2 * body_size)
-        )
-    }
+    for line, key in list(keys.items()):
+        if key[0].endswith(("_number", "_mixed")) and (
+            line.is_bold or (body_size and line.font_size >= 1.2 * body_size)
+        ):
+            del keys[line]
+    if profile is None:
+        return keys
+
+    # Compare only candidates that actually recur. An unrelated value on
+    # one page must not disqualify an otherwise consistent page number.
+    parity = 1 if page.page_number % 2 else 2
+    matches = {line: key for line, key in keys.items()
+               if (0, key) in profile or (parity, key) in profile}
+    folios = _select_folios(page, matches, rows)
+    for row in rows.values():
+        # A retained number and its label belong together, including when
+        # the number changes irregularly and never matched the profile.
+        if any(line not in folios and NUMBER.fullmatch(line.text.strip()) for line in row):
+            for line in row:
+                if line not in folios:
+                    matches.pop(line, None)
+    return {line: key for line, key in matches.items()
+            if line in folios or not key[0].endswith(("_number", "_mixed"))}
+
+
+def _select_folios(page, matches, rows):
+    """Prefer explicit pagination and isolated edge positions. Abstain on ties."""
+    numbers = {}
+    explicit = set()
+    for line, key in matches.items():
+        if not key[0].endswith("_number"):
+            continue
+        text = line.text.strip()
+        label = PAGE_LABEL.fullmatch(text)
+        numbers[line] = int((label or NUMBER.fullmatch(text))[1])
+        if label:
+            explicit.add(numbers[line])
+    if explicit:
+        if len(explicit) != 1:
+            return set()
+        return {line for line, number in numbers.items() if number in explicit}
+
+    candidates = []
+    for line, number in numbers.items():
+        x0, y0, x1, y1 = line.bbox
+        x = (x0 + x1) / (2 * page.width)
+        y = (y0 + y1) / (2 * page.height)
+        outer_band = min(y, 1 - y) <= .06
+        outer_column = min(x, 1 - x) <= .12
+        # A two-cell row with a text label is likely data. Only trust a
+        # corner number that also agrees with the physical page.
+        row = rows[matches[line][1]]
+        if len(row) == 2 and any(not re.search(r"\d", cell.text) for cell in row):
+            if not (outer_band and outer_column and number == page.page_number):
+                continue
+        if outer_band or outer_column:
+            candidates.append(line)
+    if not numbers:
+        candidates = [line for line, key in matches.items() if key[0].endswith("_mixed")]
+    return set(candidates) if len(candidates) == 1 else set()
 
 
 def collect_profile(pages) -> Profile:
@@ -93,14 +144,13 @@ def collect_profile(pages) -> Profile:
 def remove_margins(page: PDFPage, profile: Profile) -> None:
     if not profile:
         return
-    keys = _margin_keys(page)
+    keys = _margin_keys(page, profile)
     blocks = []
-    parity = 1 if page.page_number % 2 else 2
     for block in page.blocks:
         body = []
         for line in block.lines:
             key = keys.get(line)
-            if key and ((0, key) in profile or (parity, key) in profile):
+            if key:
                 if body:
                     blocks.append(PDFBlock(body))
                     body = []
