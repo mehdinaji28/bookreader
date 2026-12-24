@@ -115,6 +115,36 @@ def get_page(client, doc_id, number=1, text_only=True):
     return response.json()
 
 
+def assert_page_text(client, doc_id, number, expected):
+    normal = get_page(client, doc_id, number, text_only=False)
+    text_only = get_page(client, doc_id, number, text_only=True)
+    assert normal["text"] == text_only["text"]
+    assert normal["text"].split() == expected.split()
+
+
+def test_preserves_sequential_totals_above_page_numbers(client, tmp_path):
+    from pdf_fixtures import make_pdf
+
+    doc_id = upload_path(client, make_pdf(tmp_path, [
+        [(40, 150, f"Report {n}"), (40, 750, f"Total    {50 + n}"), (540, 780, str(n))]
+        for n in range(1, 4)
+    ]))
+    for n in range(1, 4):
+        assert_page_text(client, doc_id, n, f"Report {n} Total {50 + n}")
+
+
+def test_preserves_numbered_chapter_titles_with_separate_folios(client, tmp_path):
+    from pdf_fixtures import make_pdf
+
+    doc_id = upload_path(client, make_pdf(tmp_path, [
+        [(40, 45, f"Chapter    {n}", 22, "hebo"), (40, 150, f"Story {n}"),
+         (540, 780, str(n))]
+        for n in range(1, 4)
+    ]))
+    for n in range(1, 4):
+        assert_page_text(client, doc_id, n, f"Chapter {n} Story {n}")
+
+
 def test_page_api_returns_clean_text(client, tmp_path, mock_ollama):
     requests = mock_ollama(lambda req: None)
     doc_id = upload_book(client, tmp_path)

@@ -4,6 +4,24 @@ from pdf_fixtures import make_pdf
 from services import pdf_service
 
 
+@pytest.mark.parametrize("size,font", [(22, "helv"), (12, "hebo")])
+def test_preserves_prominent_numbered_titles_without_folios(tmp_path, size, font):
+    path = make_pdf(tmp_path, [
+        [(40, 45, f"Unit | {n}", size, font), (40, 150, "Body text.")]
+        for n in range(1, 4)
+    ])
+    assert pdf_service.get_pdf_page_text(path, 2).split() == ["Unit", "|", "2", "Body", "text."]
+
+
+@pytest.mark.parametrize("label", ["Series    {}", "{}    Series", "Series | {}"])
+def test_ambiguous_values_with_separate_page_label(tmp_path, label):
+    path = make_pdf(tmp_path, [
+        [(40, 45, label.format(n + 50)), (40, 150, "Body text."), (500, 780, f"Page {n}")]
+        for n in range(1, 4)
+    ])
+    assert pdf_service.get_pdf_page_text(path, 2).split() == (label.format(52) + " Body text.").split()
+
+
 def test_preserves_sequential_inline_totals_beside_folios(tmp_path):
     path = make_pdf(tmp_path, [
         [(40, 750, f"Total    {n + 50}"), (540, 750, str(n))]
@@ -183,13 +201,14 @@ def test_code_indentation_survives_pdf_block_break(tmp_path):
     assert blocks[1].clean_text == "    return x"
 
 
-def test_preserves_sequential_column_between_label_and_folio(tmp_path):
+@pytest.mark.parametrize("labels", ["ABC", "123"])
+def test_preserves_sequential_column_between_label_and_folio(tmp_path, labels):
     path = make_pdf(tmp_path, [
         [(40, 750, f"Sample {label}"), (300, 750, str(n + 50)), (540, 750, str(n))]
-        for n, label in enumerate("ABC", 1)
+        for n, label in enumerate(labels, 1)
     ])
     profile = pdf_service.get_pdf_info(path)["profile"]
-    assert pdf_service.read_structure(path, 2, profile).clean_text.split() == ["Sample", "B", "52"]
+    assert pdf_service.read_structure(path, 2, profile).clean_text.split() == ["Sample", labels[1], "52"]
 
 
 def test_preserves_table_values_beside_page_numbers(tmp_path):

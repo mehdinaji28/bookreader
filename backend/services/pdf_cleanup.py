@@ -9,23 +9,16 @@ from .pdf_structure import PDFPage, PDFBlock
 Margin = tuple[str, int, int, str]
 Profile = frozenset[tuple[int, Margin]]
 NUMBER = re.compile(r"[-–— ]*(\d{1,9})[-–— ]*")
-LEADING_NUMBER = re.compile(r"^(\d+)(?:\s*[|–—-]\s+|\s{2,})")
-TRAILING_NUMBER = re.compile(r"(?:(?:^|\s)page\s+|\s+[|–—-]\s*|\s{2,})(\d+)$")
+PAGE_LABEL = re.compile(r"page\s+(\d{1,9})", re.IGNORECASE)
+LEADING_NUMBER = re.compile(r"^(\d+)\s*[|–—-]\s+")
+TRAILING_NUMBER = re.compile(r"(?:\s+page\s+|\s+[|–—-]\s*)(\d+)$")
 
 
-def margin_key(line, page: PDFPage) -> Margin | None:
-    height = page.height
-    _, top, _, bottom = line.bbox
-    if bottom <= height * .1:
-        edge = "header"
-    elif top >= height * .9:
-        edge = "footer"
-    else:
-        return None
+def _margin_key(line, page: PDFPage, edge: str, baseline: int) -> Margin | None:
     text = line.text.casefold().strip()
     if not text or len(text) > 120:
         return None
-    if match := NUMBER.fullmatch(text):
+    if match := NUMBER.fullmatch(text) or PAGE_LABEL.fullmatch(text):
         # A folio tracks the physical page, possibly with an offset for
         # front matter. Keep separate columns on the same baseline distinct.
         center = (line.bbox[0] + line.bbox[2]) / 2
@@ -33,38 +26,57 @@ def margin_key(line, page: PDFPage) -> Margin | None:
         offset = int(match[1]) - page.page_number
         edge += "_number"
         text = f"column={column},offset={offset}"
-    else:
-        # A changing field in a repeated label is only a possible folio
-        # when its offset from the physical page stays constant.
+    elif re.search(r"\d", text):
+        # Whitespace alone can separate a column value or chapter number.
+        # Require a printed separator or page label before comparing offsets.
+        if not (LEADING_NUMBER.search(text) or TRAILING_NUMBER.search(text)):
+            return None
+        edge += "_mixed"
+
         def folio(match):
             return f" #{int(match[1]) - page.page_number} "
 
         text = TRAILING_NUMBER.sub(folio, text)
         text = LEADING_NUMBER.sub(folio, text)
-        text = " ".join(text.split())
-    return edge, round(bottom / height * 100), round(line.font_size), text
+    return edge, baseline, round(line.font_size), " ".join(text.split())
 
 
 def _margin_keys(page):
     keys, rows = {}, {}
+    body_sizes = Counter()
     for block in page.blocks:
         for line in block.lines:
-            key = margin_key(line, page)
+            _, top, _, bottom = line.bbox
+            if bottom <= .1 * page.height:
+                edge = "header"
+            elif top >= .9 * page.height:
+                edge = "footer"
+            else:
+                body_sizes[round(line.font_size, 1)] += len(line.text.strip())
+                continue
+            # Even protected labels count when locating interior table cells.
+            baseline = round(bottom / page.height * 100)
+            rows.setdefault(baseline, []).append(line)
+            key = _margin_key(line, page, edge, baseline)
             if key:
                 keys[line] = key
-                rows.setdefault(key[1], []).append(line)
     # A value between other cells can be a sequential table column.
     for row in rows.values():
-        if len(row) > 1 and any(keys[line][0].endswith("_number") for line in row):
-            # A separate folio makes another number on this row ambiguous,
-            # even if a table happens to count up by one on every page.
-            for line in row:
-                if not keys[line][0].endswith("_number") and re.search(r"\d", line.text):
-                    keys.pop(line)
         if len(row) >= 3:
             for line in sorted(row, key=lambda cell: cell.bbox[0])[1:-1]:
                 keys.pop(line, None)
-    return keys
+
+    # A separate folio anywhere on the page outweighs an apparent sequence
+    # inside a label. Apply the same exclusions at sampling and reading time.
+    has_folio = any(key[0].endswith("_number") for key in keys.values())
+    body_size = body_sizes.most_common(1)[0][0] if body_sizes else None
+    return {
+        line: key for line, key in keys.items()
+        if not key[0].endswith("_mixed") or (
+            not has_folio and not line.is_bold
+            and (body_size is None or line.font_size < 1.2 * body_size)
+        )
+    }
 
 
 def collect_profile(pages) -> Profile:
@@ -92,7 +104,7 @@ def remove_margins(page: PDFPage, profile: Profile) -> None:
                 if body:
                     blocks.append(PDFBlock(body))
                     body = []
-                kind = "page_number" if key[0].endswith("_number") else key[0]
+                kind = "page_number" if key[0].endswith("_number") else key[0].removesuffix("_mixed")
                 margin = PDFBlock([line], kind)
                 margin.clean_text = ""
                 blocks.append(margin)
