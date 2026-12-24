@@ -167,6 +167,28 @@ def test_reject_invalid_cell_translations(response):
         validate_cells(response, {"r0c0": "Item 12"})
 
 
+@pytest.mark.parametrize("source,result", [("Item 12", "12"), ("Accuracy", "---")])
+def test_text_cell_must_retain_words(source, result):
+    from services.table_translation import validate_cells, CellError
+    with pytest.raises(CellError):
+        validate_cells(json.dumps({"r0c0": result}), {"r0c0": source})
+    valid = {"r0c0": "AI", "r0c1": "۱۲٪"}
+    assert validate_cells(json.dumps(valid), {"r0c0": "AI", "r0c1": "12%"}) == {
+        "r0c0": "AI", "r0c1": "12%"}
+
+
+def test_symbols_only_retry_does_not_count_as_progress(client, tmp_path, mock_ollama):
+    path = make_pdf(tmp_path, [[(40, 100, "Model"), (240, 100, "Accuracy"),
+                               (40, 122, "Baseline"), (240, 122, "92%")]])
+    key, doc = upload(client, path)
+    seen = fake(mock_ollama, {"response": json.dumps({k: "---" for k in ("r0c0", "r0c1", "r1c0")}),
+                              "done": True})
+    events = stream(client, f"/api/document/{key}", page=1)
+    assert events[-1]["type"] == "error"
+    assert len([r for r in seen if r.url.path == "/api/generate"]) == 2
+    assert translation_progress(doc["paragraph_index"], doc["translations"], "fa") == (0, 1, 0)
+
+
 @pytest.mark.parametrize("localized", ["۱۲٫۵٪", "١٢٫٥ ٪", "12.5 %"])
 def test_equivalent_number_formats_keep_original(localized):
     from services.table_translation import validate_cells

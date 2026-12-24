@@ -113,9 +113,37 @@ def test_shared_paragraph_versions(client, tmp_path, mock_ollama):
     assert response.json()["text"] == "polished"
 
 
+@pytest.mark.parametrize("partial,safe,continuation,expected", [
+    ("Auto", "", "Automatic", "Automatic"),
+    ("The Auto", "The ", "Automatic.", "The Automatic."),
+    ("او می‌نو", "او ", "می‌نویسد.", "او می‌نویسد."),
+    ("first ", "first ", "last", "first last"),
+    ("Hello, wor", "Hello, ", "Hello, world!", "Hello, world!"),
+])
+def test_resume_at_word_boundary(client, tmp_path, monkeypatch, partial, safe, continuation, expected):
+    from services import ollama_service
+    url, doc = setup_book(client, tmp_path)
+    p = doc["paragraph_index"].page(1)[0]
+    checkpoints = []
+
+    async def generate(text, lang, model, left, right, prefix, **opts):
+        checkpoints.append(prefix)
+        if len(checkpoints) == 1:
+            yield partial
+            raise asyncio.CancelledError
+        yield continuation
+        opts["usage"].finish({"done_reason": "stop"})
+
+    monkeypatch.setattr(ollama_service, "stream_translate", generate)
+    assert stream(client, url, paragraph_id=p.paragraph_id)[-1]["type"] == "stopped"
+    events = stream(client, url, paragraph_id=p.paragraph_id, action="resume")
+    assert checkpoints == ["", safe]
+    assert events[-2]["entry"]["text"] == expected
+
+
 def test_resume_checkpoint(client, tmp_path, mock_ollama):
     url, _ = setup_book(client, tmp_path)
-    answers = iter([{"response": "first", "done": True}, {"response": "half"},
+    answers = iter([{"response": "first", "done": True}, {"response": "half "},
                     {"response": "rest", "done": True}])
     seen = mock_ollama(_handler(lambda: httpx.Response(200, json=next(answers))))
     assert stream(client, url, page=1)[-1]["type"] == "error"
@@ -137,7 +165,7 @@ def test_stop_live_job_and_resume(client, tmp_path, monkeypatch):
     async def stream_model(text, lang, model, left, right, partial, **opts):
         calls.append(partial)
         if not partial:
-            yield "first"
+            yield "first "
             await asyncio.Event().wait()
         else:
             yield "last"
@@ -151,14 +179,67 @@ def test_stop_live_job_and_resume(client, tmp_path, monkeypatch):
         async for event in service.stream([p], req):
             if event["type"] == "token":
                 await main.stop_job(url.split("/")[-1], event["job_id"])
-        assert event["type"] == "stopped" and event["entry"]["partial"] == "first"
+        assert event["type"] == "stopped" and event["entry"]["partial"] == "first "
         req.action = "resume"
         events = [e async for e in service.stream([p], req)]
-        assert calls == ["", "first"]
+        assert calls == ["", "first "]
         assert events[-2]["entry"]["text"] == "first last"
         assert not service.jobs
 
     asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("stop_both", [False, True])
+def test_detach_shared_listener(client, tmp_path, monkeypatch, stop_both):
+    from models.schemas import ParagraphRequest
+    from services.translation_repository import Version, TranslationKey
+    _, doc = setup_book(client, tmp_path)
+    service = doc["paragraphs"]
+    p = service.index.page(1)[0]
+
+    async def run():
+        gate = asyncio.Event()
+        started = asyncio.Event()
+        calls = []
+
+        async def generate(*args):
+            calls.append(1)
+            started.set()
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                return Version("late response")
+            return Version("done")
+
+        monkeypatch.setattr(service, "_generate", generate)
+        async def consume():
+            return [e["type"] async for e in service.stream([p], ParagraphRequest(page=1))]
+
+        a, b = [asyncio.create_task(consume()) for _ in range(2)]
+        await started.wait()
+        one, two = service.jobs.values()
+        service.stop(one)
+        if stop_both:
+            service.stop(two)
+        try:
+            assert await asyncio.wait_for(asyncio.shield(a), 1) == ["job", "start", "stopped"]
+            if stop_both:
+                assert await asyncio.wait_for(asyncio.shield(b), 1) == ["job", "start", "stopped"]
+            else:
+                assert not b.done()
+        finally:
+            gate.set()
+            await asyncio.gather(a, b)
+        entry = service.repo.read(TranslationKey.for_paragraph(p, "fa"))
+        assert calls == [1]
+        if stop_both:
+            assert entry.state == "stopped" and entry.current is None
+        else:
+            assert b.result() == ["job", "start", "paragraph_done", "done"]
+            assert entry.current.text == "done"
+        assert not service.listeners
+
+    asyncio.run(run())
 
 
 def test_cached_manual_edit_survives_page_resume(client, tmp_path, mock_ollama):
@@ -180,7 +261,8 @@ def test_resume_does_not_duplicate_echoed_prefix():
     from services.paragraph_translation import join_partial
     assert join_partial("ترجمهٔ آزمایشی ", "ترجمهٔ آزمایشی برای مطالعه") == "ترجمهٔ آزمایشی برای مطالعه"
     assert join_partial("a long prefix", "a long prefix") == "a long prefix"
-    assert join_partial("first", "last") == "first last"
+    assert join_partial("Auto", "matic") == "Automatic"
+    assert join_partial("first ", " last") == "first last"
     assert join_partial("first ", "last") == "first last"
 
 

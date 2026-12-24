@@ -9,6 +9,7 @@ class TranslationManager:
     def __init__(self, repository: TranslationRepository):
         self.repository = repository
         self._jobs: dict[TranslationKey, asyncio.Task] = {}
+        self._cancelled = set()
         self._closed = False
 
     async def translate(self, key: TranslationKey, generate: Callable[[], Awaitable[Version]],
@@ -28,6 +29,7 @@ class TranslationManager:
         return await asyncio.shield(task)
 
     def _forget(self, key, task):
+        self._cancelled.discard(task)
         if self._jobs.get(key) is task:
             del self._jobs[key]
         if not task.cancelled():
@@ -39,6 +41,8 @@ class TranslationManager:
         active = repo.transition(key, "translating", expected=queued.revision)
         try:
             result = await generate()
+            if self._closed or asyncio.current_task() in self._cancelled:
+                raise asyncio.CancelledError
             repo.save(key, result, expected=active.revision)
             return result
         except (Exception, asyncio.CancelledError) as exc:
@@ -49,7 +53,8 @@ class TranslationManager:
 
     def cancel(self, key: TranslationKey):
         if task := self._jobs.get(key):
-            task.cancel()
+            if task.cancel():
+                self._cancelled.add(task)
 
     def close(self):
         self._closed = True

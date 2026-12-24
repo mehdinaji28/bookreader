@@ -27,12 +27,42 @@ def test_memory_repository_contract(client):
     first = repo.save(target, Version("first"), expected=0)
     second = replace(target, paragraph_id="second")
     repo.save(second, Version("second"), expected=0)
-    assert repo.read(target).current is None
+    assert target not in repo._entries
+    assert repo.read(target) == first
     with pytest.raises(ValueError):
-        repo.save(target, Version("stale"), expected=first.revision)
-    repo.save(target, Version("edited", kind="edited"), expected=0)
+        repo.save(target, Version("stale"), expected=0)
+    repo.save(target, Version("edited", kind="edited"), expected=first.revision)
     repo.save(replace(target, language="en"), Version("third"), expected=0)
     assert repo.read(target).current.text == "edited"
+    repo.close()
+
+
+def test_session_keeps_translations_after_eviction(client, tmp_path):
+    from pdf_fixtures import make_pdf
+    from services.progress import translation_progress
+    from services.translation_repository import TranslationKey, Version
+
+    doc_id, doc = upload(client, make_pdf(tmp_path, [[(30, 80 + i * 60, f"Sample {i}.")
+                                                     for i in range(3)]]))
+    repo = doc["translations"]
+    repo.raw_limit = 2
+    index = doc["paragraph_index"]
+    targets = [TranslationKey.for_paragraph(p, "fa") for p in index.page(1)]
+    first = targets[0]
+    original = Version("سلام", cells=(("سلام", "12%"),), settings=(("num_ctx", "8192"),))
+    repo.save(first, original, expected=0)
+    for key in targets[1:]:
+        repo.save(key, Version("result"), expected=0)
+    assert len(repo._raw) == 2 and first not in repo._entries
+    assert translation_progress(index, repo, "fa") == (3, 3, 100)
+    assert translation_progress(index, repo, "en") == (0, 3, 0)
+
+    async def unexpected():
+        pytest.fail("cache miss caused a duplicate model call")
+
+    assert asyncio.run(doc["translation_manager"].translate(first, unexpected)) == original
+    assert client.delete(f"/api/document/{doc_id}").status_code == 200
+    assert repo.read(first).current is None
 
 
 def test_translation_state_transitions():

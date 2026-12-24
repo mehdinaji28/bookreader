@@ -1,10 +1,11 @@
-import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { FiCopy, FiEdit3, FiSquare } from 'react-icons/fi';
 import useParagraphs, { translatable } from '../lib/useParagraphs';
 import { fa } from '../lib/ui';
 import { recordPosition, errorMessage } from '../services/api';
 import ConfirmDialog from './ConfirmDialog';
+import ReadingDialog from './ReadingDialog';
 import PdfGuide from './PdfGuide';
 import PdfTable from './PdfTable';
 import './ParagraphReader.css';
@@ -31,7 +32,10 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
   const empty = !loading && ready && !rows.length;
   const draftKey = row => language + ':' + row.paragraph_id;
   const draft = row => drafts[draftKey(row)];
+  const latestDrafts = useRef(drafts);
+  useLayoutEffect(() => { latestDrafts.current = drafts; }, [drafts]);
   const editing = rows.some(r => draft(r));
+  const editor = rows.find(row => draft(row)?.single);
   const prose = targets.filter(r => r.block_kind !== 'table');
   const stopped = targets.some(r => r.state === 'stopped' || r.state === 'failed');
   const disabled = busy || !targets.length || editing || loading;
@@ -82,20 +86,32 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
     if (ready && !loading) restoreSelection();
   }, [mode, ready, page, image, loading]);
 
-  function updateDraft(row, value) {
+  function updateDraft(row, value, single = false) {
     setDrafts(old => {
       const next = { ...old };
       const key = draftKey(row);
       if (value === undefined) delete next[key];
-      else next[key] = { revision: old[key]?.revision ?? row.revision, value };
+      else next[key] = { revision: old[key]?.revision ?? row.revision, value,
+        single: old[key]?.single ?? single };
       return next;
     });
   }
 
   async function save(row) {
-    const { value, revision } = draft(row);
-    if (value !== row.text && !await change({ ...row, revision }, 'edit', value)) return false;
-    updateDraft(row);
+    const key = draftKey(row);
+    const submitted = latestDrafts.current[key];
+    if (!submitted) return true;
+    const { value, revision } = submitted;
+    if (!value.trim()) return false;
+    const entry = value === row.text ? row : await change({ ...row, revision }, 'edit', value);
+    if (!entry) return false;
+    setDrafts(old => {
+      if (!old[key]) return old;
+      const next = { ...old };
+      if (old[key] === submitted) delete next[key];
+      else next[key] = { ...old[key], revision: entry.revision };
+      return next;
+    });
     return true;
   }
 
@@ -117,7 +133,7 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
     if (event.target.closest('button,textarea')) return;
     const selection = window.getSelection();
     const text = selection?.toString().trim();
-    if (text && selection.rangeCount) onSelect(text, selection.getRangeAt(0).getBoundingClientRect());
+    if (text && selection.rangeCount) onSelect(text);
   }
 
   function translateParagraph(id, action) {
@@ -156,7 +172,7 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
           onClick={() => { pendingJump.current = id; setActive(id); onPage(n); }}>{fa(n)}</button>)}
       </div>}
       {!canTranslate ? <pre dir="auto" className="whitespace-pre-wrap">{row.source}</pre> :
-        draft(row) ? <div>
+        draft(row) && !draft(row).single ? <div>
           <textarea aria-label={'ویرایش بند ' + fa(i+1)} dir="auto" rows={4} className="reading-fa"
             value={draft(row).value} onChange={e => updateDraft(row, e.target.value)} />
           <div className="pair-tools">
@@ -188,7 +204,7 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
               </button>}
               {row.text && <>
                 {row.kind !== 'raw' && <strong>{row.kind === 'edited' ? 'ویرایش‌شده' : 'روان‌شده'}</strong>}
-                {!table && <button disabled={!!busy} onClick={() => updateDraft(row, row.text)}><FiEdit3/> ویرایش</button>}
+                {!table && <button disabled={!!busy} onClick={() => updateDraft(row, row.text, true)}><FiEdit3/> ویرایش</button>}
                 {!table && <button disabled={!!busy} onClick={() => change(row, 'refine')}>روان‌تر کن</button>}
                 {row.can_undo && <button disabled={!!busy} onClick={() => change(row, 'undo')}>برگرداندن</button>}
                 <button aria-label="کپی ترجمهٔ بند" onClick={() => copy(row.text)}><FiCopy/></button>
@@ -215,7 +231,7 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
 
   const originalFirst = !swapped || mode !== 'side';
   const originLabel = 'متن اصلی · صفحهٔ ' + fa(page);
-  const translatedLabel = 'ترجمه';
+  const translatedLabel = 'ترجمهٔ ' + props.languageLabel;
   return <div className={'paragraph-reader flex flex-col flex-1 gap-2 ' + (image ? 'min-h-0' : 'min-h-[360px]')}>
     <div className="flex items-center flex-wrap justify-between gap-2 text-sm">
       <div className="flex items-center flex-wrap gap-2">
@@ -249,6 +265,20 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
             {complete ? 'ترجمه کامل شد' : stopped ? 'ادامهٔ صفحه' : 'ترجمهٔ صفحه'}</button>}
       </div>
     </div>
+    {editor && <ReadingDialog
+      title={'ویرایش ترجمه' + (editor.pages.length > 1 ?
+        ' · مشترک بین صفحات ' + editor.pages.map(fa).join(' و ') : '')}
+      onClose={() => updateDraft(editor)}>
+      <div className="reading-excerpt" dir="auto">{editor.source}</div>
+      <textarea className="reading-fa" aria-label="ویرایش ترجمه" rows={5} dir={translationDir}
+        value={draft(editor).value} onChange={event => updateDraft(editor, event.target.value)} />
+      {error && <div role="alert" className="text-danger">{error}</div>}
+      <div className="flex gap-2">
+        <button className="primary" disabled={!!busy || !draft(editor).value.trim()}
+          onClick={() => save(editor)}>ذخیرهٔ ویرایش</button>
+        <button onClick={() => updateDraft(editor)}>بستن</button>
+      </div>
+    </ReadingDialog>}
     <ConfirmDialog open={replacement !== null}
       title={replacement === 'page' ? 'ترجمهٔ دوبارهٔ صفحه' : 'ترجمهٔ دوبارهٔ بند'}
       body="ترجمهٔ تازه جای نسخهٔ فعلی و ویرایش‌های دستی را می‌گیرد. تغییر بند مشترک در هر دو صفحه دیده می‌شود."
@@ -258,17 +288,21 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
         else translateParagraph(replacement, 'restart');
         setReplacement(null);
       }} />
-    {error && <div role="alert" className="bg-danger-soft text-danger rounded-lg px-3 py-2 text-sm">
+    {props.pageError && <div role="alert" className="bg-danger-soft text-danger rounded-lg px-3 py-2 text-sm">
+      {props.pageError} <button type="button" onClick={props.retryPage}>تلاش دوباره برای دریافت صفحه</button>
+    </div>}
+    {error && !editor && <div role="alert" className="bg-danger-soft text-danger rounded-lg px-3 py-2 text-sm">
       {error} <button onClick={retry}>بازخوانی</button></div>}
     <div className={'book-shell ' + (image ? 'image-view' : mode)}>
       {image && <PdfGuide key={page} src={pageData.image} label={originLabel} rows={rows} fitPage={fitPage}
         reading={selected} running={runningId} jump={jump} swapped={swapped} />}
       <article ref={container} className="book-rows" aria-label="مطالعهٔ دوزبانه" onMouseUp={selectText}>
+        {mode === 'only' && <div className="pair heads"><div>{translatedLabel}</div></div>}
         {mode === 'side' && !image && <div className="pair heads">
           <div>{originalFirst ? originLabel : translatedLabel}</div>
           <div>{originalFirst ? translatedLabel : originLabel}</div>
         </div>}
-        {loading || !ready ? <div className="p-6">{error ? 'صفحه دریافت نشد.' : 'در حال دریافت متن…'}</div>
+        {!ready ? <div className="p-6">{error ? 'صفحه دریافت نشد.' : 'در حال دریافت متن…'}</div>
           : empty ? <div className="p-6">در این صفحه متنی پیدا نشد.</div> : rows.map(rowView)}
       </article>
     </div>

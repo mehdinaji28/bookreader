@@ -61,6 +61,8 @@ export default function App() {
   const [currentPage, setCurrentPage] = useState(1);
   const [pageData, setPageData] = useState(null);
   const [pageLoading, setPageLoading] = useState(false);
+  const [pageError, setPageError] = useState('');
+  const [pageAttempt, setPageAttempt] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const fileInputRef = useRef(null);
@@ -137,13 +139,19 @@ export default function App() {
         setPageData(data);
       })
       .catch((err) => {
-        if (!signal.aborted) setError('خطا در خواندن صفحه: ' + errorMessage(err));
+        if (!signal.aborted) setPageError('خطا در خواندن صفحه: ' + errorMessage(err));
       })
       .finally(() => {
         if (!signal.aborted) setPageLoading(false);
       });
     return () => controller.abort();
-  }, [docId, currentPage]);
+  }, [docId, currentPage, pageAttempt]);
+
+  function retryPage() {
+    setPageError('');
+    setPageLoading(true);
+    setPageAttempt(n => n + 1);
+  }
 
   // ─── Model status for the header chip ────────────────────
   let modelStatus = 'ready';
@@ -165,6 +173,7 @@ export default function App() {
       const info = await uploadFile(file);
       setDocId(info.document_id);
       setDocInfo(info);
+      setPageError('');
       setPageLoading(true);
       setPageData(null);
       setCurrentPage(1);
@@ -209,6 +218,7 @@ export default function App() {
     if (page !== currentPage && page >= 1 && page <= (docInfo?.total_pages || 1)) {
       setPageData(null);
       setPageLoading(true);
+      setPageError('');
       closeLookup();
       setSelectedText('');
       setCurrentPage(page);
@@ -235,18 +245,18 @@ export default function App() {
     setShortcuts(false);
   };
 
-  const handleTextSelect = async (text, rect = window.getSelection()?.getRangeAt(0).getBoundingClientRect()) => {
-    if (!rect || !text) return;
+  const handleTextSelect = async (text) => {
+    if (!text) return;
     lookupRequest.current?.abort();
     const controller = new AbortController();
     lookupRequest.current = controller;
-    setLookup({ text, rect });
+    setLookup({ text });
     try {
       const result = await chatWithAI(text, QUICK_LOOK_QUESTION, pageData?.text || '', selectedModel, controller.signal);
       if (!result.answer?.trim()) throw new Error('پاسخی دریافت نشد.');
-      if (!controller.signal.aborted) setLookup({ text, rect, answer: result.answer });
+      if (!controller.signal.aborted) setLookup({ text, answer: result.answer });
     } catch (err) {
-      if (!controller.signal.aborted) setLookup({ text, rect, error: errorMessage(err) });
+      if (!controller.signal.aborted) setLookup({ text, error: errorMessage(err) });
     }
   };
 
@@ -387,8 +397,10 @@ export default function App() {
             <ParagraphReader
               key={docId} ref={reader} docId={docId} page={currentPage}
               totalPages={totalPages} pageData={pageData} loading={pageLoading}
+              pageError={pageError} retryPage={retryPage}
               view={sourceView} setView={setSourceView} mode={readingMode} swapped={panesSwapped}
               language={targetLang} model={selectedModel} onSelect={handleTextSelect}
+              languageLabel={languages[targetLang]?.name?.split(' (')[0] || targetLang}
               onPage={handlePageChange} paused={chatLoading || Boolean(lookup && !lookup.answer && !lookup.error)}
             />
 
@@ -412,7 +424,7 @@ export default function App() {
 
           {lookup && (
             <QuickLook lookup={lookup} onClose={closeLookup}
-              onRetry={() => handleTextSelect(lookup.text, lookup.rect)}
+              onRetry={() => handleTextSelect(lookup.text)}
               onContinue={() => {
                 setSelectedText(lookup.text);
                 closeLookup();

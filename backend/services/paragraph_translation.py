@@ -19,6 +19,7 @@ class Job:
     events: asyncio.Queue = field(default_factory=asyncio.Queue)
     stopped: bool = False
     key: TranslationKey | None = None
+    worker: asyncio.Task | None = None
 
     def send(self, name, **details):
         self.events.put_nowait({"type": name, "job_id": self.id,
@@ -26,12 +27,21 @@ class Job:
                                 **details})
 
 
+def resume_prefix(draft):
+    # A token may end inside a word, including a Persian compound with a ZWNJ.
+    # Ask for the whole trailing word again instead of guessing its boundary.
+    for i in range(len(draft) - 1, -1, -1):
+        if draft[i].isspace():
+            return draft[:i + 1]
+    return ""
+
+
 def join_partial(prefix, suffix):
     # Some models replay the entire checkpoint before continuing.
     if prefix and suffix.startswith(prefix):
         return suffix
-    if prefix and suffix and prefix[-1].isalnum() and suffix[0].isalnum():
-        return prefix + " " + suffix
+    if prefix and prefix[-1].isspace():
+        return prefix + suffix.lstrip()
     return prefix + suffix
 
 
@@ -66,8 +76,9 @@ class ParagraphTranslation:
     async def _generate(self, p, key, req):
         if p.kind == "table":
             return await translate_table(p.cells, key.language, req.model, req.background)
-        prefix = self.partials.get(key, "") if req.action == "resume" else ""
-        self.partials[key] = prefix
+        if req.action != "resume":
+            self.partials.pop(key, None)
+        prefix = resume_prefix(self.partials.get(key, ""))
         neighbors = await run_in_threadpool(self.index.neighbors, p)
         before, after = select_context(p, neighbors)
         usage = ollama.GenerationUsage()
@@ -89,9 +100,17 @@ class ParagraphTranslation:
                        prompt_version=PROMPT_VERSION, settings=(("num_ctx", str(ollama.NUM_CTX)),))
 
     def stop(self, job):
+        if job.stopped:
+            return
         job.stopped = True
-        if job.key and self.listeners.get(job.key) == {job}:
-            self.manager.cancel(job.key)
+        listeners = self.listeners.get(job.key)
+        if listeners and job in listeners:
+            listeners.remove(job)
+            if listeners:
+                # The shared generation is shielded from this observer's cancellation.
+                job.worker.cancel()
+            else:
+                self.manager.cancel(job.key)
 
     def close(self):
         for task in self.refinements:
@@ -124,12 +143,16 @@ class ParagraphTranslation:
                         key, lambda: self._generate(p, key, req),
                         restart=req.action == "restart" or bool(retry_single and entry.current),
                     )
+                    if job.stopped:
+                        break
                     self.partials.pop(key, None)
                     job.send("paragraph_done", entry=self.entry(key))
                 finally:
-                    self.listeners[key].discard(job)
-                    if not self.listeners[key]:
-                        del self.listeners[key]
+                    listeners = self.listeners.get(key)
+                    if listeners is not None:
+                        listeners.discard(job)
+                        if not listeners:
+                            del self.listeners[key]
             job.send("stopped" if job.stopped else "done")
         except asyncio.CancelledError:
             job.send("stopped", entry=self.entry(job.key) if job.key else None)
@@ -145,7 +168,7 @@ class ParagraphTranslation:
     async def stream(self, paragraphs, req):
         job = Job()
         self.jobs[job.id] = job
-        worker = asyncio.create_task(self._produce(job, paragraphs, req))
+        worker = job.worker = asyncio.create_task(self._produce(job, paragraphs, req))
         try:
             yield dict(type="job", job_id=job.id, paragraph_id=None)
             while True:

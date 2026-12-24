@@ -46,6 +46,9 @@ def validate_cells(raw, source):
         if not isinstance(value, str) or not value.strip():
             errors.append((key, "پاسخ سلول خالی، تکراری یا نامعتبر است"))
             continue
+        if any(c.isalpha() for c in original) and not any(c.isalpha() for c in value):
+            errors.append((key, "مدل متن سلول را حذف کرد"))
+            continue
         numbers = _NUMBER.findall(original)
         if list(map(_normalize, numbers)) != list(map(_normalize, _NUMBER.findall(value))):
             errors.append((key, "مدل مقدار عددی سلول را تغییر داد"))

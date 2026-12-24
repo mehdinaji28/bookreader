@@ -125,7 +125,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
         action, text, revision: row.revision, target_lang: language, model,
       }, controller.signal);
       patch(work.id, entry);
-      return true;
+      return entry;
     } catch (err) {
       if (!controller.signal.aborted) setError(errorMessage(err));
       refresh();

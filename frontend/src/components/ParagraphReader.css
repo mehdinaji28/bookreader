@@ -1,22 +1,35 @@
-.paragraph-reader {
+.paragraph-reader, .reading-dialog {
   --pair-line: #ded8cb;
   --pair-wash: #e6f0ea;
   --pair-hint: #f6f1e4;
   --pair-accent: #2e6b5e;
-  container-type: inline-size;
 }
-.dark .paragraph-reader {
+.paragraph-reader { container-type: inline-size }
+.dark .paragraph-reader, .dark .reading-dialog {
   --pair-line: #394248;
   --pair-wash: #213d37;
   --pair-hint: #353126;
   --pair-accent: #88d0b9;
 }
-.paragraph-reader button {
+.reading-dialog {
+  margin: auto; width: min(92%, 520px); max-height: 92dvh; overflow: auto;
+  padding: 24px; border: 1px solid var(--pair-line); border-radius: 18px;
+  background: var(--surface); color: inherit; font-size: 15px; line-height: 1.75;
+  user-select: text;
+}
+.reading-dialog::backdrop { background: #12151866 }
+.reading-dialog h3 { font-size: 1.17em; font-weight: 700 }
+.reading-excerpt { margin: 16px 0; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
+.reading-dialog textarea {
+  display: block; width: 100%; margin: 16px 0; resize: vertical; padding: 6px 13px;
+  border: 1px solid var(--pair-line); border-radius: 10px;
+}
+.paragraph-reader button, .reading-dialog button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   padding: 6px 13px; font-size: 14px; border: 1px solid var(--pair-line); border-radius: 10px;
 }
 .paragraph-reader button:disabled { opacity: .52; cursor: default }
-.paragraph-reader button:where(:not(.pdf-hit)):hover:enabled { color: var(--pair-accent); background: var(--pair-wash) }
+.paragraph-reader button:where(:not(.pdf-hit)):hover:enabled, .reading-dialog button:hover:enabled { color: var(--pair-accent); background: var(--pair-wash) }
 .paragraph-reader button.primary { color: var(--surface); background: var(--pair-accent); border-color: transparent }
 .paragraph-reader small { font-size: 13px; color: var(--muted) }
 .book-shell { flex: 1; min-height: 0; width: 100%; margin-inline: auto }
