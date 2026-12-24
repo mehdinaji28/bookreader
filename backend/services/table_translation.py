@@ -3,11 +3,10 @@ import json
 import re
 
 from . import ollama_service as ollama
-from .paragraphs import text_cells
+from .paragraphs import QUANTITY, text_cells
 from .translation_repository import Version
 
 
-_NUMBER = re.compile(r"[+−-]?\d+(?:[.,٫٬]\d+)*(?:[ \t\u00a0]*[%٪])?")
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬٪−", "01234567890123456789.,%-")
 
 
@@ -46,15 +45,16 @@ def validate_cells(raw, source):
         if not isinstance(value, str) or not value.strip():
             errors.append((key, "پاسخ سلول خالی، تکراری یا نامعتبر است"))
             continue
-        if any(c.isalpha() for c in original) and not any(c.isalpha() for c in value):
+        if (any(c.isalpha() for c in QUANTITY.sub("", original))
+                and not any(c.isalpha() for c in QUANTITY.sub("", value))):
             errors.append((key, "مدل متن سلول را حذف کرد"))
             continue
-        numbers = _NUMBER.findall(original)
-        if list(map(_normalize, numbers)) != list(map(_normalize, _NUMBER.findall(value))):
-            errors.append((key, "مدل مقدار عددی سلول را تغییر داد"))
+        numbers = QUANTITY.findall(original)
+        if list(map(_normalize, numbers)) != list(map(_normalize, QUANTITY.findall(value))):
+            errors.append((key, "مدل مقدار عددی یا واحد سلول را تغییر داد"))
             continue
         originals = iter(numbers)
-        valid[key] = _NUMBER.sub(lambda _: next(originals), value.strip())
+        valid[key] = QUANTITY.sub(lambda _: next(originals), value.strip())
     if errors:
         key, reason = errors[0]
         r, c = re.match(r"r(\d+)c(\d+)", key).groups()
@@ -67,7 +67,7 @@ def _repair_inputs(source):
     fragments = {}
     templates = {}
     for key, value in source.items():
-        parts = re.split(f"({_NUMBER.pattern})", value)
+        parts = re.split(f"({QUANTITY.pattern})", value)
         for i in range(0, len(parts), 2):
             part = parts[i]
             if not any(ch.isalpha() for ch in part):
@@ -115,7 +115,7 @@ async def translate_table(grid, language, model, background):
                 part if isinstance(part, str) else part[0] + fixed[part[1]] + part[2]
                 for part in parts
             )
-        return values
+        return validate_cells(json.dumps(values), source)
 
     values = await batch(list(text_cells(grid)))
     cells = tuple(tuple(values.get(f"r{r}c{c}", value) for c, value in enumerate(row))

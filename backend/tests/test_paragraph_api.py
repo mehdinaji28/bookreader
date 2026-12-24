@@ -119,6 +119,8 @@ def test_shared_paragraph_versions(client, tmp_path, mock_ollama):
     ("او می‌نو", "او ", "می‌نویسد.", "او می‌نویسد."),
     ("first ", "first ", "last", "first last"),
     ("Hello, wor", "Hello, ", "Hello, world!", "Hello, world!"),
+    ("The test suc", "The test ", " The\ntest  succeeded.", "The test succeeded."),
+    ("او هم می‌نو", "او هم ", "\nاو  هم\nمی‌نویسد.", "او هم می‌نویسد."),
 ])
 def test_resume_at_word_boundary(client, tmp_path, monkeypatch, partial, safe, continuation, expected):
     from services import ollama_service
@@ -139,6 +141,25 @@ def test_resume_at_word_boundary(client, tmp_path, monkeypatch, partial, safe, c
     events = stream(client, url, paragraph_id=p.paragraph_id, action="resume")
     assert checkpoints == ["", safe]
     assert events[-2]["entry"]["text"] == expected
+
+
+@pytest.mark.parametrize("echo", ["The test  ", "\nThe  test\n"])
+@pytest.mark.parametrize("previous", ["", "saved"])
+def test_resume_echo_only(client, tmp_path, mock_ollama, echo, previous):
+    url, _ = setup_book(client, tmp_path)
+    pid = rows(client, url)[0]["paragraph_id"]
+    if previous:
+        fake(mock_ollama, {"response": previous, "done": True})
+        stream(client, url, paragraph_id=pid)
+    fake(mock_ollama, {"response": "The test suc"}, {"done": True, "done_reason": "length"})
+    assert stream(client, url, paragraph_id=pid, action="restart")[-1]["type"] == "error"
+    fake(mock_ollama, {"response": echo[:4]}, {"response": echo[4:], "done": True})
+    events = stream(client, url, paragraph_id=pid, action="resume")
+    assert events[-1]["type"] == "error"
+    assert not any(e["type"] in {"token", "paragraph_done"} for e in events)
+    row = rows(client, url)[0]
+    assert row["partial"] == "The test suc" and row["text"] == previous
+    assert row["state"] != "completed"
 
 
 def test_resume_checkpoint(client, tmp_path, mock_ollama):

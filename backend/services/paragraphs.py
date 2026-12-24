@@ -8,14 +8,22 @@ STRUCTURE_VERSION = 1
 Anchor = tuple[str | int, ...]
 Grid = tuple[tuple[str, ...], ...]
 
+# Shared by extraction, response validation and the text-only repair pass.
+_UNIT = (
+    r"(?:[kKMGTPE]?i?[Bb](?:/s|ps)?|[kMGT]?Hz|[kKmMbBtT]|°[CF]|"
+    r"[kcmnµμu]?m[²³]?|[kmnµμu]?g|[mµμu]?[Ll]|[mnµμu]?s|min|h|"
+    r"[kMGmµμ]?(?:W|Wh|V|A|Ah|J|Pa)|mol|lb|oz|ft|mph)"
+)
+QUANTITY = re.compile(
+    rf"[+−-]?\d+(?:[.,٫٬]\d+)*(?:[ \t\u00a0]*(?:[%٪]|{_UNIT}(?:/{_UNIT})?(?![A-Za-z²³])))?"
+)
+
 
 def text_cells(grid):
     """Keep empty cells, quantities and numeric units such as 7B local."""
     for r, row in enumerate(grid or ()):
         for c, value in enumerate(row):
-            if any(ch.isalpha() for ch in value) and not re.fullmatch(
-                r"[+−-]?[\d.,٫٬]+\s*(?:[kKmMbBtT]|[kMGT]?B|[kmc]?m|kg|ms|[kMG]?Hz|°[CF])", value.strip()
-            ):
+            if any(ch.isalpha() for ch in QUANTITY.sub("", value)):
                 yield f"r{r}c{c}", value
 
 

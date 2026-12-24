@@ -38,10 +38,17 @@ def resume_prefix(draft):
 
 def join_partial(prefix, suffix):
     # Some models replay the entire checkpoint before continuing.
+    if prefix and prefix[-1].isspace():
+        # Compare words only. Keep the original formatting on both sides.
+        words = prefix.split()
+        parts = suffix.split(None, len(words))
+        if parts[:len(words)] == words:
+            return prefix + (parts[-1] if len(parts) > len(words) else "")
+        if len(parts) <= len(words) and " ".join(words).startswith(" ".join(parts)):
+            return prefix  # A streamed echo may still be incomplete.
+        return prefix + suffix.lstrip()
     if prefix and suffix.startswith(prefix):
         return suffix
-    if prefix and prefix[-1].isspace():
-        return prefix + suffix.lstrip()
     return prefix + suffix
 
 
@@ -83,20 +90,21 @@ class ParagraphTranslation:
         before, after = select_context(p, neighbors)
         usage = ollama.GenerationUsage()
         suffix = ""
+        current = prefix
         async for token in ollama.stream_translate(
             p.text, key.language, req.model, before, after, prefix,
             usage=usage, paragraph=True, background=req.background
         ):
             suffix += token
-            if prefix.startswith(suffix):
-                continue
             current = join_partial(prefix, suffix)
+            if current == prefix:
+                continue
             self.partials[key] = current
             for listener in self.listeners.get(key, ()):
                 listener.send("token", text=token, partial=current)
         ollama.validate_generation(usage.done, usage.done_reason,
-                                   "" if prefix.startswith(suffix) else suffix)
-        return Version(join_partial(prefix, suffix), model=usage.model,
+                                   current[len(prefix):])
+        return Version(current, model=usage.model,
                        prompt_version=PROMPT_VERSION, settings=(("num_ctx", str(ollama.NUM_CTX)),))
 
     def stop(self, job):

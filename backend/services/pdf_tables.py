@@ -118,17 +118,24 @@ def _borderless(lines):
         run = [first]
         last = i
         matches = 1
+        last_full = first
         for j in range(i, len(rows)):
             row = rows[j]
             if row[0].bbox[3] - run[-1][0].bbox[3] > 3.2 * size:
                 break
             if _matches(first, row, size):
                 matches += 1
+                last_full = row
                 last = j + 1
             elif len(row) >= len(first) or not all(
                 any(abs(line.bbox[0] - col.bbox[0]) <= size for col in first) for line in row
             ):
                 break
+            elif (matches >= 2 and len(row) >= 2 and j == last
+                  and row[0].bbox[3] - run[-1][0].bbox[3] > 1.4 * size):
+                # Multiple aligned cells support a trailing sparse row.
+                # A single line could just be a caption beneath the table.
+                last = j + 1
             run.append(row)
         # Two aligned lines alone are weak evidence. Accept a short grid
         # when a text header is followed by numeric data in the same columns.
@@ -137,7 +144,7 @@ def _borderless(lines):
         run = run[:last - i + 1]
         if matches == 2 and not (
             all(any(c.isalpha() for c in cell.text) for cell in first)
-            and any(any(c.isdigit() for c in cell.text) for cell in run[-1][1:])
+            and any(any(c.isdigit() for c in cell.text) for cell in last_full[1:])
         ):
             continue
         members = [line for row in run for line in row]

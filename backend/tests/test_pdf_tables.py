@@ -110,6 +110,27 @@ def test_vertical_merge_keeps_following_column(client, tmp_path):
     assert row["cells"][2] == ["", "Large"]
 
 
+@pytest.mark.parametrize("note", ["Table 1. Overall results.", "A separate sentence follows."])
+def test_borderless_final_row(client, tmp_path, mock_ollama, note):
+    grid = [["Test", "Count", "Rate"], ["Alpha", "14", "92%"],
+            ["Beta", "16", "98%"], ["Total", "", "95%"]]
+    lines = [(40 + 130 * j, y, cell) for y, row in zip([120, 147, 174, 202], grid)
+             for j, cell in enumerate(row) if cell]
+    key, _ = upload(client, make_pdf(tmp_path, [lines + [(40, 229, note)]]))
+    url = f"/api/document/{key}"
+    result = rows(client, url)
+    assert result[0]["cells"] == grid
+    table, after = result
+    assert after["source"] == note
+    assert 202 / 800 < table["boxes"][0][3] < after["boxes"][0][1]
+    values = {"r0c0": "آزمون", "r0c1": "تعداد", "r0c2": "نرخ",
+              "r1c0": "آلفا", "r2c0": "بتا", "r3c0": "جمع"}
+    fake(mock_ollama, {"response": json.dumps(values), "done": True})
+    events = stream(client, url, paragraph_id=table["paragraph_id"])
+    assert events[-1]["type"] == "done"
+    assert rows(client, url)[0]["translated_cells"][-1] == ["جمع", "", "95%"]
+
+
 def test_incomplete_borderless_row_preserves_gap(client, tmp_path):
     path = make_pdf(tmp_path, [[(40 + j * 130, 100 + i * 27, f"Value {i}{j}")
                                 for i in range(4) for j in range(3) if (i, j) != (2, 1)]])
@@ -196,10 +217,32 @@ def test_equivalent_number_formats_keep_original(localized):
     assert validate_cells(raw, {"r0c0": "Growth 12.5%"}) == {"r0c0": "رشد 12.5%"}
 
 
-def test_repair_only_invalid_cells_with_numbers_locked(client, tmp_path, monkeypatch):
+@pytest.mark.parametrize("source,result", [
+    ("5 mg", "5 kg"), ("Storage 32 GB", "حافظه 32 MB"),
+    ("Speed 100 km/h", "سرعت 100"), ("Storage 32 GB", "32 GB"),
+    ("Values 5 mg and 10 kg", "مقادیر ۵ kg و ۱۰ mg"),
+])
+def test_reject_changed_units(source, result):
+    from services.table_translation import validate_cells, CellError
+    with pytest.raises(CellError):
+        validate_cells(json.dumps({"r0c0": result}), {"r0c0": source})
+
+
+def test_units_stay_local_and_allow_localized_digits():
+    from services.paragraphs import text_cells
+    from services.table_translation import validate_cells
+    grid = [["5 mg", "100 km/h", "32GB", "Storage 32 GB at 50%"]]
+    source = dict(text_cells(grid))
+    assert source == {"r0c3": grid[0][-1]}
+    raw = json.dumps({"r0c3": "حافظه ۳۲GB در ۵۰٪"})
+    assert validate_cells(raw, source) == {"r0c3": "حافظه 32 GB در 50%"}
+
+
+@pytest.mark.parametrize("quantity,wrong", [("12", "13"), ("32 GB", "32 MB")])
+def test_repair_only_invalid_cells_with_numbers_locked(client, tmp_path, monkeypatch, quantity, wrong):
     from services import ollama_service
     path = make_pdf(tmp_path, [[(40, 100, "Model"), (240, 100, "Accuracy"),
-                               (40, 122, "Group 12"), (240, 122, "92%")]])
+                               (40, 122, "Group " + quantity), (240, 122, "92%")]])
     key, _ = upload(client, path)
     calls = []
 
@@ -210,17 +253,17 @@ def test_repair_only_invalid_cells_with_numbers_locked(client, tmp_path, monkeyp
         calls.append(json.loads(text))
         usage.finish({"done_reason": "stop"})
         if len(calls) == 1:
-            yield json.dumps({"r0c0": "مدل", "r1c0": "گروه 13"})
+            yield json.dumps({"r0c0": "مدل", "r1c0": "گروه " + wrong})
         else:
             yield json.dumps({"r0c1": "دقت", "r1c0s0": "گروه"})
 
     monkeypatch.setattr(ollama_service, "_resolve_model", resolve)
     monkeypatch.setattr(ollama_service, "stream_translate", generate)
     events = stream(client, f"/api/document/{key}", page=1)
-    assert calls == [{"r0c0": "Model", "r0c1": "Accuracy", "r1c0": "Group 12"},
+    assert calls == [{"r0c0": "Model", "r0c1": "Accuracy", "r1c0": "Group " + quantity},
                      {"r0c1": "Accuracy", "r1c0s0": "Group"}]
     assert events[-1]["type"] == "done"
-    assert events[-2]["entry"]["translated_cells"] == [["مدل", "دقت"], ["گروه 12", "92%"]]
+    assert events[-2]["entry"]["translated_cells"] == [["مدل", "دقت"], ["گروه " + quantity, "92%"]]
 
 
 def test_persistent_empty_cell_identifies_position(client, tmp_path, mock_ollama):
