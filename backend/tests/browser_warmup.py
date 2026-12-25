@@ -198,6 +198,7 @@ def scenario(ws, url, path):
     shot("failed")
     status("آماده")
     assert len(loads) == 5
+    js("document.querySelector('[data-pid]').click()")  # The tools belong to the selected paragraph.
     press("از اول")
     press("ترجمهٔ دوباره")
     check("document.body.innerText.includes('Synthetic translation.')")

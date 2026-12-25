@@ -5,11 +5,14 @@ export const translatable = row => row.translatable === true;
 // Text without letters is never sent to the model, but the reader's own edit of it is shown.
 export const readable = row => translatable(row) || row.kind === 'edited';
 
+const NO_PROBLEM = { message: '', id: null };
+
 // One instance per open document and language. Page changes keep the active stream.
 export default function useParagraphs({ docId, language, page, totalPages, model, paused, preload }) {
   const [snapshot, setSnapshot] = useState(null);
   const [busy, setBusy] = useState(null);
-  const [error, setError] = useState('');
+  // `id` is the paragraph whose work failed; a page that did not load has none.
+  const [problem, setProblem] = useState(NO_PROBLEM);
   const [reload, setReload] = useState(0);
   const current = useRef(null);
   const scheduled = useRef(new Set());
@@ -29,7 +32,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
     getParagraphs(docId, page, language, controller.signal).then(result => {
       if (!controller.signal.aborted) setSnapshot({ page, rows: result });
     }).catch(err => {
-      if (!controller.signal.aborted) setError(errorMessage(err));
+      if (!controller.signal.aborted) setProblem({ message: errorMessage(err), id: null });
     });
     return () => controller.abort();
   }, [docId, page, language, reload]);
@@ -68,7 +71,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
     work.finished = new Promise(resolve => { work.finish = resolve; });
     current.current = work;
     setBusy({ ...work });
-    setError('');
+    setProblem(NO_PROBLEM);
     try {
       const result = await streamParagraphs(docId, {
         ...(id ? { paragraph_id: id } : { page: number }),
@@ -85,9 +88,9 @@ export default function useParagraphs({ docId, language, page, totalPages, model
         if (pid && event.entry) patch(pid, event.entry);
         if (event.type === 'token') patch(pid, { partial: event.partial, state: 'translating' });
       });
-      if (result.type === 'error') setError(result.message);
+      if (result.type === 'error') setProblem({ message: result.message, id: result.paragraph_id });
     } catch (err) {
-      if (!controller.signal.aborted) setError(errorMessage(err));
+      if (!controller.signal.aborted) setProblem({ message: errorMessage(err), id: work.id });
     } finally {
       work.finish();
       if (current.current === work) {
@@ -118,7 +121,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
         translate(next, null, 'start', true);
       }
     }).catch(err => {
-      if (!controller.signal.aborted) setError(errorMessage(err));
+      if (!controller.signal.aborted) setProblem({ message: errorMessage(err), id: null });
     });
     return () => controller.abort();
   }, [docId, language, page, totalPages, paused, ready, rows.length, busy, preload, translate, stop]);
@@ -130,7 +133,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
     const work = { controller, id: row.paragraph_id, number: page, action };
     current.current = work;
     setBusy(work);
-    setError('');
+    setProblem(NO_PROBLEM);
     try {
       const entry = await changeVersion(docId, work.id, {
         action, text, revision: row.revision, target_lang: language, model,
@@ -138,7 +141,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
       patch(work.id, entry);
       return entry;
     } catch (err) {
-      if (!controller.signal.aborted) setError(errorMessage(err));
+      if (!controller.signal.aborted) setProblem({ message: errorMessage(err), id: work.id });
       refresh();
       return false;
     } finally {
@@ -151,7 +154,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
 
   const away = busy?.background && busy.number !== page;
   return { rows, targets, count, complete, busy: away ? null : busy,
-    prefetching: away ? busy.number : null, error, stop, change,
-    ready: snapshot?.page === page, retry: () => { setError(''); refresh(); },
+    prefetching: away ? busy.number : null, error: problem.message, errorId: problem.id, stop, change,
+    ready: snapshot?.page === page, retry: () => { setProblem(NO_PROBLEM); refresh(); },
     translate: (id, action, revisions) => translate(page, id, action, false, revisions) };
 }

@@ -6,6 +6,7 @@ import { fileProblem } from './lib/fileProblem';
 import Library from './components/Library';
 import ParagraphReader from './components/ParagraphReader';
 import PagePill from './components/PagePill';
+import Segmented from './components/Segmented';
 import TextSettings from './components/TextSettings';
 import { DEFAULT_TEXT_SETTINGS, migrateTextSettings, textSettingsStyle } from './lib/reading';
 import ChatDrawer from './components/ChatDrawer';
@@ -471,32 +472,26 @@ export default function App() {
         <div inert={uploading} className="flex-1 flex min-h-0">
           <SideNav current="reading" onLibrary={() => returnToLibrary()} />
 
-          <main inert={narrow && chatOpen} className="@container flex-1 min-w-0 flex flex-col gap-2.5 px-5 max-sm:px-3 py-3 overflow-auto select-text">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div role="group" aria-label="حالت خواندن" className="flex p-[3px] rounded-[10px] bg-segment">
-                {READING_MODES.map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    aria-pressed={readingMode === mode}
-                    onClick={() => setReadingMode(mode)}
-                    className={`h-[34px] px-3.5 rounded-lg text-[13px] ${
-                      readingMode === mode ? 'bg-surface text-ink shadow-sm' : 'text-ink-2'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <div className="flex items-center gap-1.5">
+          <main inert={narrow && chatOpen} className="@container flex-1 min-w-0 flex flex-col px-5 max-sm:px-2.5 pt-2.5 pb-3 overflow-auto">
+            <ParagraphReader
+              key={docId} ref={reader} docId={docId} page={currentPage} pdf={docInfo.file_type === 'pdf'}
+              initialParagraph={currentPage === docInfo.last_page ? docInfo.last_paragraph_id : null}
+              totalPages={totalPages} pageData={pageData} loading={pageLoading}
+              pageError={pageError} retryPage={retryPage}
+              view={sourceView} setView={setSourceView} mode={readingMode} swapped={panesSwapped}
+              language={targetLang} model={selectedModel} onSelect={handleTextSelect}
+              languageLabel={languages[targetLang]?.name?.split(' (')[0] || targetLang}
+              onPage={handlePageChange} onWorking={setWorking} paused={chatLoading || Boolean(lookup && !lookup.answer && !lookup.error)}
+              modes={<Segmented label="حالت خواندن" options={READING_MODES} value={readingMode} onChange={setReadingMode} />}
+              tools={<>
                 {readingMode === 'side' && (
                   <button
                     type="button"
                     onClick={() => setPanesSwapped((s) => !s)}
-                    aria-label="جابه‌جایی پنل‌ها"
+                    aria-label="جابه‌جایی برگه‌ها"
                     aria-pressed={panesSwapped}
                     title="جابه‌جایی جای متن اصلی و ترجمه"
-                    className="w-9 h-9 rounded-lg flex items-center justify-center text-ink-2 hover:bg-sunken"
+                    className="size-9 rounded-lg grid place-items-center text-ink-2 hover:bg-sunken"
                   >
                     <FiColumns size={17} aria-hidden="true" />
                   </button>
@@ -506,36 +501,22 @@ export default function App() {
                   <FiHelpCircle size={17} />
                 </button>
                 <TextSettings settings={textSettings} onChange={setTextSettings} />
-              </div>
-            </div>
-
-            <ParagraphReader
-              key={docId} ref={reader} docId={docId} page={currentPage}
-              initialParagraph={currentPage === docInfo.last_page ? docInfo.last_paragraph_id : null}
-              totalPages={totalPages} pageData={pageData} loading={pageLoading}
-              pageError={pageError} retryPage={retryPage}
-              view={sourceView} setView={setSourceView} mode={readingMode} swapped={panesSwapped}
-              language={targetLang} model={selectedModel} onSelect={handleTextSelect}
-              languageLabel={languages[targetLang]?.name?.split(' (')[0] || targetLang}
-              onPage={handlePageChange} onWorking={setWorking} paused={chatLoading || Boolean(lookup && !lookup.answer && !lookup.error)}
-            />
-
-            <div className="relative shrink-0">
-              <PagePill
+              </>}
+              pill={<PagePill
                 key={currentPage}
                 currentPage={currentPage}
                 totalPages={totalPages}
                 onPageChange={handlePageChange}
                 disabled={pageLoading}
-              />
-              {!chatOpen && (
+              />}
+              chat={!chatOpen && (
                 <button id="open-chat" type="button" onClick={() => { closeLookup(); setChatOpen(true); }}
-                  className="absolute bottom-1 left-1 flex items-center gap-2 h-11 px-4 rounded-xl border border-line-strong bg-surface shadow-card text-sm font-semibold hover:bg-sunken max-sm:px-3 max-sm:left-0"
-                  aria-label="گفتگو با متن">
-                  <FiMessageSquare size={17} /><span className="max-sm:hidden">گفتگو با متن</span>
+                  className="flex items-center gap-2 h-11 px-3.5 rounded-xl border border-line-strong bg-surface text-[13.5px] font-semibold hover:bg-sunken"
+                  aria-label="گفتگو با متن" title="گفتگو با متن (Ctrl+K)">
+                  <FiMessageSquare size={17} className="text-accent" /><span>گفتگو</span>
                 </button>
               )}
-            </div>
+            />
           </main>
 
           {lookup && (

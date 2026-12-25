@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { FiChevronLeft, FiChevronRight } from 'react-icons/fi';
 import { fa, parseNumber } from '../lib/ui';
 
-// Page navigation under the panes: previous, the page number, next.
+// Page navigation in the bottom bar: previous, the page number, next.
 // Right to left: "previous" sits on the right (→), "next" on the left (←).
 export default function PagePill({ currentPage, totalPages, onPageChange, disabled }) {
   const [input, setInput] = useState(fa(currentPage));
@@ -21,19 +21,19 @@ export default function PagePill({ currentPage, totalPages, onPageChange, disabl
     'w-9 h-9 rounded-full flex items-center justify-center text-ink-2 hover:bg-sunken disabled:opacity-35 disabled:hover:bg-transparent';
 
   return (
-    <div className="flex justify-center">
-      <div className="flex items-center gap-1 p-1 rounded-full bg-surface border border-line">
+    <div className="page-pill flex justify-center">
+      <div className="flex items-center gap-1 p-[3px] rounded-full bg-surface border border-line">
         <button
           type="button"
           aria-label="صفحهٔ قبل"
-          title="صفحهٔ قبل"
+          title="صفحهٔ قبل (→)"
           onClick={() => onPageChange(currentPage - 1)}
           disabled={disabled || currentPage <= 1}
           className={arrow}
         >
           <FiChevronRight size={16} aria-hidden="true" />
         </button>
-        <form onSubmit={submit} className="flex items-center gap-2 px-1.5 text-[13px] text-ink-2">
+        <form onSubmit={submit} className="flex items-center gap-2 px-1.5 text-[13px] text-ink-2 whitespace-nowrap">
           <label htmlFor="page-number">صفحهٔ</label>
           <input
             id="page-number"
@@ -49,7 +49,7 @@ export default function PagePill({ currentPage, totalPages, onPageChange, disabl
         <button
           type="button"
           aria-label="صفحهٔ بعد"
-          title="صفحهٔ بعد"
+          title="صفحهٔ بعد (←)"
           onClick={() => onPageChange(currentPage + 1)}
           disabled={disabled || currentPage >= totalPages}
           className={arrow}

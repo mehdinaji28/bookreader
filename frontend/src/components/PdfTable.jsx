@@ -26,8 +26,6 @@ export default function PdfTable({ row, image, translationDir }) {
   const cells = translated ? row.translated_cells : row.cells;
   const label = translated ? 'ترجمهٔ جدول' : 'جدول اصلی';
   return <div className="pdf-table">
-    <small>{label}</small>
-    {row.estimated_grid && <small> · چیدمان تقریبی</small>}
     {cells ? <table dir={translationDir || 'ltr'} className={translated ? 'reading-fa' : undefined} aria-label={label}>
       <tbody>{cells.map((values, i) => <tr key={i}>
         {values.map((text, j) => {
@@ -40,6 +38,7 @@ export default function PdfTable({ row, image, translationDir }) {
     </table> : image && row.boxes?.length ?
       <TableCrop image={image} box={row.boxes[0]} source={row.source} /> :
       <pre dir="auto" className="whitespace-pre-wrap">{row.source}</pre>}
+    {row.estimated_grid && <small>چیدمان تقریبی</small>}
     {!cells && <small>ساختار سلول‌ها مشخص نیست. فقط تصویر جدول نمایش داده می‌شود.</small>}
   </div>;
 }

@@ -92,7 +92,7 @@ def scenario(ws, url, path):
     assert len(targets) == 3 and targets[0] == PROSE + "²⁶" and "42" not in targets, targets
     first = "document.querySelector('[data-pid] .destination .reading-fa').innerText.trim()"
     assert js(first) == "ترجمهٔ آزمایشی.²⁶", ascii(js(first))
-    check("document.body.innerText.includes('ویرایش صفحه')")  # The page counts as complete.
+    check("document.body.innerText.includes('ترجمه کامل شد')")  # The page counts as complete.
     shot("text")
     print("one request per block, marker restored, page complete OK", flush=True)
 
@@ -143,16 +143,19 @@ def scenario(ws, url, path):
     row = "document.querySelectorAll('[data-pid]')[{}].querySelector('.destination').innerText"
     check(row.format(1) + ".includes('۲۶')")
     assert js(row.format(2) + ".trim()") == "27", ascii(js(row.format(2)))
-    assert "از ۱ بخش" in js("document.querySelector('[role=status]:has(progress)').innerText")
+    assert "از ۱ بند" in js("document.querySelector('[role=status]:has(progress)').innerText")
+    js("document.querySelectorAll('[data-pid]')[1].click()")  # The tools belong to the selected paragraph.
+    check("!!document.querySelectorAll('[data-pid]')[1].querySelector('button')")
     names = "Array.from(document.querySelectorAll('[data-pid]')[1].querySelectorAll('button')).map(b => b.innerText.trim())"
-    assert js(names) == ["ویرایش", ""], ascii(js(names))  # Nothing here can ask the model.
-    js("document.querySelectorAll('[data-pid]')[1].click()")
+    assert js(names) == ["ویرایش", "کپی"], ascii(js(names))  # Nothing here can ask the model.
     js(button("ترجمهٔ صفحه"))
     check("document.body.innerText.includes('ترجمه کامل شد')")
     assert targets == ["The first paragraph has words."], targets
     assert "۲۶" in js(row.format(1))
     js("navigator.clipboard.writeText = async text => { window.copied = text; }")
-    js(button("کپی صفحه"))
+    js("document.querySelector('button[aria-label=\"کارهای صفحه\"]').click()")
+    check("!!document.querySelector('[role=menuitem]')")
+    js(button("کپی ترجمهٔ صفحه"))
     check("window.copied === 'ترجمهٔ آزمایشی.\\n\\n۲۶\\n\\n27'")
 
     js("document.querySelectorAll('[data-pid]')[1].querySelector('button').click()")
@@ -162,7 +165,7 @@ def scenario(ws, url, path):
        + box + ".dispatchEvent(new Event('input', {bubbles: true}))")
     js(button("ذخیرهٔ ویرایش"))
     check(row.format(1) + ".includes('بیست و شش')")
-    js(button("برگرداندن"))
+    js(button("برگردان"))
     check(row.format(1) + ".includes('۲۶')")
     assert len(targets) == 1, targets
     print("saved edit of a number stays visible, editable and away from the model OK", flush=True)
