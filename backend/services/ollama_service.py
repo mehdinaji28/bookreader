@@ -1,3 +1,4 @@
+import asyncio
 import httpx
 import json
 import re
@@ -256,19 +257,32 @@ async def warm_up(model: str | None = None, disconnected=None) -> str:
 
     A generate call without a prompt only loads the model. It sends the same
     num_ctx as every other call: a model loaded with another context size is
-    loaded again. It waits behind the user's own work in the queue. If
-    `disconnected` says the request was dropped while it waited (the user picked
-    another model), nothing is loaded.
+    loaded again. It waits behind the user's own work in the queue.
+
+    `disconnected` says whether the request was dropped (the user picked another
+    model or closed the book). Then the load is not started, or is cut off, so it
+    does not hold the only model slot: a large model can take over a minute.
     """
     model = await _resolve_model(model)
     async with model_queue.slot(background=True):
-        if disconnected is None or not await disconnected():
-            await _post_generate({
-                "model": model,
-                "stream": False,
-                "keep_alive": KEEP_ALIVE,
-                "options": {"num_ctx": NUM_CTX},
-            })
+        if disconnected and await disconnected():
+            return model
+        load = asyncio.create_task(_post_generate({
+            "model": model,
+            "stream": False,
+            "keep_alive": KEEP_ALIVE,
+            "options": {"num_ctx": NUM_CTX},
+        }))
+        try:
+            while not load.done():
+                if disconnected and await disconnected():
+                    return model
+                await asyncio.wait({load}, timeout=.2)
+            load.result()  # raises what the load raised
+        finally:
+            # Closing the connection is what makes Ollama drop an unfinished load.
+            load.cancel()
+            await asyncio.gather(load, return_exceptions=True)
     return model
 
 

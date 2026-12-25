@@ -65,10 +65,10 @@ def scenario(ws, url, path):
     def opened():
         check("!!document.querySelector('[data-pid]')")
 
-    def upload():
+    def upload(source=ROOT / "test_docs/sample-2pages.pdf"):
         node = send("DOM.getDocument")["root"]["nodeId"]
         target = send("DOM.querySelector", nodeId=node, selector="input[type=file]")["nodeId"]
-        send("DOM.setFileInputFiles", nodeId=target, files=[str(ROOT / "test_docs/sample-2pages.pdf")])
+        send("DOM.setFileInputFiles", nodeId=target, files=[str(source)])
         opened()
 
     def menu(is_open):
@@ -204,7 +204,39 @@ def scenario(ws, url, path):
     load_fails.clear()
     print("failed load is shown and does not block OK", flush=True)
 
-    # 7. A model that is not installed: the chip says so, no request is sent
+    # 7. Going back to a model used earlier also waits for the work of another one
+    library()
+    upload(path)
+    wait(lambda: len(loads) == 6)
+    status("آماده")
+    time.sleep(.5)
+    page, ahead, used = threading.Event(), threading.Event(), []
+
+    async def staged(*args, background, **kwargs):
+        used.append((args[2], background))
+        assert await asyncio.to_thread((ahead if background else page).wait, 30)
+        async for token in generate(*args, **kwargs):
+            yield token
+
+    main.ollama_service.stream_translate = staged
+    js("document.querySelector('[role=switch]').click()")
+    press("ترجمهٔ صفحه")
+    wait(lambda: used == [(B, False)])
+    pick(A)
+    page.set()
+    wait(lambda: (A, True) in used)  # the next page is translated ahead with A
+    before = len(loads)
+    pick(B)
+    time.sleep(1.2)
+    assert len(loads) == before, loads
+    ahead.set()
+    wait(lambda: len(loads) == before + 1)
+    time.sleep(.6)
+    assert loads[before:] == [B]
+    main.ollama_service.stream_translate = generate
+    print("going back to an earlier model waits for running work OK", flush=True)
+
+    # 8. A model that is not installed: the chip says so, no request is sent
     js("localStorage.setItem('model', 'gone:1b')")
     send("Page.navigate", url=url + "/?again")
     check("!!document.querySelector('.library-open')")

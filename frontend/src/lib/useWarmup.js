@@ -21,6 +21,10 @@ export default function useWarmup({ docId, model, idle, onError }) {
   const due = key !== '' && started === key;
   const report = useEffectEvent(onError);
 
+  // Another book or model starts from the beginning. Without this, going back to an
+  // earlier model would skip the wait below.
+  useEffect(() => () => setStarted(''), [key]);
+
   useEffect(() => {
     if (!key || !idle) return undefined;
     const timer = setTimeout(() => setStarted(key), IDLE_MS);

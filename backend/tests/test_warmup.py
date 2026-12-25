@@ -80,6 +80,40 @@ def test_warm_skips_a_request_abandoned_in_the_queue(mock_ollama, gone, loads):
     assert len(_generate_bodies(seen)) == loads
 
 
+def test_warm_stops_when_abandoned_while_loading(mock_ollama):
+    loading, cancelled = [], []
+
+    async def handler(request):
+        if request.url.path == "/api/generate" and "prompt" not in json.loads(request.content):
+            loading.append(1)
+            try:
+                await asyncio.Event().wait()  # a load that never ends by itself
+            finally:
+                cancelled.append(1)
+        return _ollama(request)
+
+    mock_ollama(handler)
+    gone = False
+
+    async def disconnected():
+        return gone
+
+    async def run():
+        nonlocal gone
+        warm = asyncio.create_task(ollama_service.warm_up(MODEL, disconnected))
+        while not loading:
+            await asyncio.sleep(.01)
+        chat = asyncio.create_task(ollama_service.chat_with_context("Hello", "?", model=MODEL))
+        await asyncio.sleep(.5)
+        assert not chat.done() and not cancelled  # still wanted, so it keeps loading
+        gone = True
+        assert await asyncio.wait_for(chat, 2) == PERSIAN
+        await warm
+        assert cancelled == [1]
+
+    asyncio.run(run())
+
+
 def _down(request):
     raise httpx.ConnectError("connection refused", request=request)
 
