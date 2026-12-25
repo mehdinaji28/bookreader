@@ -38,6 +38,12 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
   const { rows, targets, count, complete, busy, error, stop, change, prefetching,
     ready, retry, translate } = useParagraphs(props);
   const { active, setActive } = props;
+  const { onWorking } = props;
+  const working = Boolean(busy || prefetching);
+  useEffect(() => {
+    onWorking(working);
+    return () => onWorking(false);
+  }, [working, onWorking]);
   const [replacement, setReplacement] = useState(null);
   const [notice, setNotice] = useState(null);
   const container = useRef(null);

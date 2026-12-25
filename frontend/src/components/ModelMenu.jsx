@@ -1,19 +1,21 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import { FiChevronDown } from 'react-icons/fi';
 import { useDismiss } from '../lib/ui';
+import { getLoadedModels } from '../services/api';
 
 // The model chip in the header and its list of installed models.
 // status: 'ready' | 'missing' | 'preparing' | 'offline' | 'loading'
 const STATUS = {
   ready: { dot: 'bg-dot-ok', label: 'آماده' },
-  preparing: { dot: 'bg-dot-wait animate-pulse-soft', label: 'در حال آماده شدن…' },
+  preparing: { dot: 'bg-dot-wait animate-pulse-soft', label: 'در حال بارگذاری در حافظه…' },
   missing: { dot: 'bg-dot-bad', label: 'نصب نیست' },
   offline: { dot: 'bg-dot-bad', label: 'Ollama در دسترس نیست' },
   loading: { dot: 'bg-line-strong', label: 'در حال خواندن فهرست…' },
 };
 
-export default function ModelMenu({ models, defaultModel, selectedModel, status, onSelect }) {
+export default function ModelMenu({ models, defaultModel, selectedModel, status, onSelect, onError }) {
   const [open, setOpen] = useState(false);
+  const [loaded, setLoaded] = useState([]); // models in memory, asked while the menu is open
   const [active, setActive] = useState(0);
   const wrapRef = useRef(null);
   const buttonRef = useRef(null);
@@ -24,6 +26,25 @@ export default function ModelMenu({ models, defaultModel, selectedModel, status,
   useEffect(() => {
     if (open) listRef.current?.focus();
   }, [open]);
+
+  // Ollama unloads a model by itself, so ask each time the menu opens, and again
+  // when a load ends while it is open.
+  const report = useEffectEvent(onError);
+  useEffect(() => {
+    if (!open) return undefined;
+    const controller = new AbortController();
+    getLoadedModels(controller.signal)
+      .then((names) => {
+        if (!controller.signal.aborted) setLoaded(names);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) report(err);
+      });
+    return () => {
+      controller.abort();
+      setLoaded([]);
+    };
+  }, [open, status]);
 
   const close = useCallback(() => setOpen(false), []);
   useDismiss(wrapRef, open, close);
@@ -128,6 +149,7 @@ export default function ModelMenu({ models, defaultModel, selectedModel, status,
                     </span>
                     <span className={`text-[12.5px] ${selected ? 'text-accent-strong' : 'text-muted'}`}>
                       {name === defaultModel ? 'پیش‌فرض' : 'نصب‌شده'}
+                      {loaded.includes(name) && ' · در حافظه'}
                     </span>
                   </li>
                 );

@@ -14,6 +14,7 @@ import ShortcutsDialog from './components/ShortcutsDialog';
 import ErrorBar from './components/ErrorBar';
 import ConfirmDialog from './components/ConfirmDialog';
 import { useStoredState } from './lib/ui';
+import useWarmup from './lib/useWarmup';
 import {
   uploadFile,
   openBook,
@@ -88,6 +89,7 @@ export default function App() {
   }, []);
   const [chatOpen, setChatOpen] = useStoredState('chatOpen', false);
   const [shortcuts, setShortcuts] = useState(false);
+  const [working, setWorking] = useState(false); // the reader is translating or refining
   const [lookup, setLookup] = useState(null);
   const lookupRequest = useRef(null);
   const chatRequest = useRef(null);
@@ -165,6 +167,14 @@ export default function App() {
   if (modelsState === 'loading') modelStatus = 'loading';
   else if (modelsState === 'offline') modelStatus = 'offline';
   else if (selectedModel && !models.includes(selectedModel)) modelStatus = 'missing';
+
+  const warming = useWarmup({
+    docId,
+    model: modelStatus === 'ready' ? selectedModel : '',
+    idle: !working,
+    onError: (err) => setError('مدل در حافظه بارگذاری نشد: ' + errorMessage(err)),
+  });
+  if (warming) modelStatus = 'preparing';
 
   // ─── Document handlers ───────────────────────────────────
 
@@ -431,7 +441,10 @@ export default function App() {
             closeLookup();
             setTargetLang(lang);
           }}
-          modelMenu={{ models, defaultModel, selectedModel, status: modelStatus, onSelect: setSelectedModel }}
+          modelMenu={{
+            models, defaultModel, selectedModel, status: modelStatus, onSelect: setSelectedModel,
+            onError: (err) => setError('مدل‌های داخل حافظه مشخص نشد: ' + errorMessage(err)),
+          }}
           dark={dark}
           onToggleDark={() => setDark(!dark)}
         />
@@ -504,7 +517,7 @@ export default function App() {
               view={sourceView} setView={setSourceView} mode={readingMode} swapped={panesSwapped}
               language={targetLang} model={selectedModel} onSelect={handleTextSelect}
               languageLabel={languages[targetLang]?.name?.split(' (')[0] || targetLang}
-              onPage={handlePageChange} paused={chatLoading || Boolean(lookup && !lookup.answer && !lookup.error)}
+              onPage={handlePageChange} onWorking={setWorking} paused={chatLoading || Boolean(lookup && !lookup.answer && !lookup.error)}
             />
 
             <div className="relative shrink-0">

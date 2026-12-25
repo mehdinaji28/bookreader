@@ -37,6 +37,10 @@ async def models(**kw):
     return ["qwen3:4b-instruct"]
 
 
+async def warm_up(model, disconnected=None):
+    return model
+
+
 async def chat(selected, question, *args):
     assert "Synthetic translation" in selected
     return "Mock reply."
@@ -278,6 +282,7 @@ def run(folder, scenario=exercise, profile_name="browser"):
     os.environ["DEFAULT_MODEL"] = "qwen3:4b-instruct"
     main.ollama_service.list_models = models
     main.ollama_service.chat_with_context = chat
+    main.ollama_service.warm_up = warm_up
     httpx.AsyncHTTPTransport.handle_async_request = offline
     main.ollama_service.stream_translate = generate
     if not any(isinstance(getattr(route, "app", None), StaticFiles) for route in main.app.routes):
