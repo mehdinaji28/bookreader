@@ -129,9 +129,11 @@ def test_index_out_of_order(client, tmp_path):
     assert index.get(last.paragraph_id) == last
     with pytest.raises(KeyError):
         index.get("unknown")
-    client.delete(f"/api/document/{key}")
-    assert not index.ids
     assert other["paragraph_index"].page(3) == (last,)
+    client.delete(f"/api/document/{key}")
+    assert not index.ids and not other["paragraph_index"].ids
+    with pytest.raises(ValueError, match="closed"):
+        other["paragraph_index"].page(3)
 
 
 def test_virtual_block_kinds(client, tmp_path):

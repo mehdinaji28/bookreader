@@ -9,3 +9,5 @@ beautifulsoup4==4.12.3
 pydantic==2.10.3
 aiofiles==24.1.0
 python-dotenv==1.0.1
+SQLAlchemy==2.0.29
+alembic==1.19.0

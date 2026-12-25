@@ -7,15 +7,15 @@ from conftest import TEST_DOCS
 from test_paragraphs import upload
 
 
-def test_memory_repository_contract(client):
-    from services.translation_repository import MemoryRepository, TranslationKey, Version
+def test_persistent_repository_contract(client):
+    from services.translation_repository import TranslationKey, Version
 
     key, doc = upload(client, TEST_DOCS / "sample.docx")
     _, other = upload(client, TEST_DOCS / "sample.docx")
     paragraph = doc["paragraph_index"].page(1)[0]
     target = TranslationKey.for_paragraph(paragraph, "fa")
     doc["translations"].save(target, Version("first"), expected=0)
-    assert other["translations"].read(target).current is None
+    assert other["translations"].read(target).current.text == "first"
     assert doc["translations"].read(replace(target, language="de")).current is None
     assert doc["translations"].read(replace(target, content_hash="changed")).current is None
     client.delete(f"/api/document/{key}")
@@ -23,6 +23,10 @@ def test_memory_repository_contract(client):
     with pytest.raises(RuntimeError):
         doc["translations"].save(target, Version("late"), expected=0)
 
+def test_memory_repository_contract():
+    from services.translation_repository import MemoryRepository, TranslationKey, Version
+
+    target = TranslationKey("first", "hash", "fa")
     repo = MemoryRepository(raw_limit=1)
     first = repo.save(target, Version("first"), expected=0)
     second = replace(target, paragraph_id="second")
@@ -44,8 +48,8 @@ def test_session_keeps_translations_after_eviction(client, tmp_path):
 
     doc_id, doc = upload(client, make_pdf(tmp_path, [[(30, 80 + i * 60, f"Sample {i}.")
                                                      for i in range(3)]]))
-    repo = doc["translations"]
-    repo.raw_limit = 2
+    from services.translation_repository import MemoryRepository
+    repo = MemoryRepository(raw_limit=2)
     index = doc["paragraph_index"]
     targets = [TranslationKey.for_paragraph(p, "fa") for p in index.page(1)]
     first = targets[0]
@@ -60,8 +64,10 @@ def test_session_keeps_translations_after_eviction(client, tmp_path):
     async def unexpected():
         pytest.fail("cache miss caused a duplicate model call")
 
-    assert asyncio.run(doc["translation_manager"].translate(first, unexpected)) == original
+    from services.translation_manager import TranslationManager
+    assert asyncio.run(TranslationManager(repo).translate(first, unexpected)) == original
     assert client.delete(f"/api/document/{doc_id}").status_code == 200
+    repo.close()
     assert repo.read(first).current is None
 
 

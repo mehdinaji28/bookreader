@@ -9,7 +9,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parent / ".env")
+if not os.getenv("TRANSLATE_TESTING"):
+    load_dotenv(Path(__file__).resolve().parent / ".env")
 
 
 def ollama_base_url() -> str:

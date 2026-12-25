@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 from typing import Optional, Literal
 
 
@@ -13,6 +13,7 @@ class ParagraphRequest(BaseModel):
     target_lang: str = "fa"
     model: str | None = None
     action: Literal["start", "resume", "restart"] = "start"
+    expected_revisions: dict[str, StrictInt] = Field(default_factory=dict)
     background: bool = False
 
 
@@ -58,6 +59,9 @@ class ChatResponse(BaseModel):
     answer: str
 
 class DocumentInfo(BaseModel):
+    reading_percent: float | None = None
+    last_page: int | None = None
+    last_paragraph_id: str | None = None
     document_id: str
     filename: str
     total_pages: int

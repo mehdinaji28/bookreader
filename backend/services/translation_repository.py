@@ -39,6 +39,8 @@ class Entry:
     state: str = "pending"
     current: Version | None = None
     previous: Version | None = None
+    partial: str = ""
+    attempt: dict | None = None
 
 
 class TranslationRepository(Protocol):

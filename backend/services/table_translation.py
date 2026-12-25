@@ -125,4 +125,4 @@ async def translate_table(grid, language, model, background):
     text = "\n".join("\t".join(cell.replace("\n", " ").replace("\t", " ") for cell in row)
                      for row in cells)
     return Version(text, model=model, prompt_version="table-v2", cells=cells,
-                   settings=(("num_ctx", str(ollama.NUM_CTX)),))
+                   settings=tuple((k, str(v)) for k, v in ollama.generation_options().items()))

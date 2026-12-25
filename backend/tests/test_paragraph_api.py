@@ -44,6 +44,10 @@ def rows(client, url, n=1):
     return response.json()["rows"]
 
 
+def page_revisions(client, url, n=1):
+    return {r["paragraph_id"]: r["revision"] for r in rows(client, url, n)}
+
+
 def stream(client, url, **body):
     response = client.post(url + "/translate/stream", json=body)
     assert response.status_code == 200, response.text
@@ -152,9 +156,12 @@ def test_resume_echo_only(client, tmp_path, mock_ollama, echo, previous):
         fake(mock_ollama, {"response": previous, "done": True})
         stream(client, url, paragraph_id=pid)
     fake(mock_ollama, {"response": "The test suc"}, {"done": True, "done_reason": "length"})
-    assert stream(client, url, paragraph_id=pid, action="restart")[-1]["type"] == "error"
+    assert stream(client, url, paragraph_id=pid, action="restart",
+                  expected_revisions=page_revisions(client, url))[-1]["type"] == "error"
     fake(mock_ollama, {"response": echo[:4]}, {"response": echo[4:], "done": True})
-    events = stream(client, url, paragraph_id=pid, action="resume")
+    events = stream(client, url, paragraph_id=pid, action="resume",
+                    expected_revisions=page_revisions(client, url))
+    assert any(e["type"] == "start" for e in events)
     assert events[-1]["type"] == "error"
     assert not any(e["type"] in {"token", "paragraph_done"} for e in events)
     row = rows(client, url)[0]
@@ -271,7 +278,8 @@ def test_cached_manual_edit_survives_page_resume(client, tmp_path, mock_ollama):
     path = url + "/paragraphs/" + row["paragraph_id"] + "/versions"
     client.post(path, json={"action": "edit", "revision": row["revision"], "text": "edited"})
     fake(mock_ollama, {"response": "bad", "done": True, "done_reason": "length"})
-    assert stream(client, url, paragraph_id=row["paragraph_id"], action="restart")[-1]["type"] == "error"
+    assert stream(client, url, paragraph_id=row["paragraph_id"], action="restart",
+                  expected_revisions=page_revisions(client, url))[-1]["type"] == "error"
     calls = fake(mock_ollama, {"response": "replaced", "done": True})
     stream(client, url, page=1, action="resume")
     assert rows(client, url)[0]["text"] == "edited"
@@ -324,7 +332,8 @@ def test_model_choice_and_new_language(client, tmp_path, mock_ollama):
     seen = mock_ollama(handler)
     for model, language, action in [("alpha", "fa", "start"), ("beta", "fa", "start"),
                                     ("beta", "de", "start"), ("beta", "fa", "restart")]:
-        events = stream(client, url, paragraph_id=pid, model=model, target_lang=language, action=action)
+        events = stream(client, url, paragraph_id=pid, model=model, target_lang=language, action=action,
+                        expected_revisions=page_revisions(client, url) if action == "restart" else {})
         assert events[-1]["type"] == "done"
     payloads = [json.loads(r.content) for r in seen if r.url.path == "/api/generate"]
     assert [p["model"] for p in payloads] == ["alpha", "beta", "beta"]

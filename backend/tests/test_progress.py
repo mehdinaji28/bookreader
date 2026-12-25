@@ -86,3 +86,38 @@ def test_reading_position_is_separate_from_prefetch(client, tmp_path):
     assert doc["reader"].last_paragraph == row["paragraph_id"]
     assert doc["reader"].percent == 50
     assert client.post(url + "/position", json={"page": 2, "paragraph_id": row["paragraph_id"]}).status_code == 400
+
+
+def test_position_survives_restart_without_prefetch(client, tmp_path):
+    import main
+    from test_paragraphs import upload
+    from pdf_fixtures import make_pdf
+    path = make_pdf(tmp_path, [[(30, 120, f"Sample {n}.")] for n in range(4)])
+    key, doc = upload(client, path)
+    url = f"/api/document/{key}"
+    pid = doc["paragraph_index"].page(3)[0].paragraph_id
+    for _ in range(2):
+        assert client.post(url + "/position", json={"page": 3, "paragraph_id": pid}).status_code == 200
+    client.get(url + "/page/4/paragraphs")
+    main.documents.clear()
+    response = client.post("/api/upload", files={"file": ("moved.pdf", path.read_bytes())}).json()
+    assert (response["last_page"], response["last_paragraph_id"]) == (3, pid)
+    assert main.documents[response["document_id"]]["reader"].percent == 25
+
+
+def test_persistent_progress_is_unique_per_language(client, tmp_path):
+    from services.progress import translation_progress
+    from test_paragraph_api import setup_book
+    from test_paragraphs import upload
+    from pathlib import Path
+    _, doc = setup_book(client, tmp_path)
+    index, repo = doc["paragraph_index"], doc["translations"]
+    for p in index.page(1):
+        repo.save(TranslationKey.for_paragraph(p, "fa"), Version("ok"), expected=0)
+    assert translation_progress(index, repo, "fa")[2] is None
+    index.advance(1, 3)
+    _, other = upload(client, Path(doc["path"]))
+    fresh, saved = other["paragraph_index"], other["translations"]
+    assert translation_progress(fresh, saved, "fa") == (2, 3, 200 / 3)
+    assert translation_progress(fresh, saved, "de") == (0, 3, 0)
+    assert not fresh.ids  # coverage did not extract or materialize all the pages
