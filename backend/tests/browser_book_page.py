@@ -38,6 +38,7 @@ OLLAMA_DOWN = "ارتباط با Ollama برقرار نشد. اجرای ollama s
 asked = []  # the text of every translation request that reached the model
 abandoned = []  # requests that were cancelled while the model worked
 slow = []  # a request whose text contains an item sends half and waits
+refining = []  # drafts the model started to refine
 down = []  # while it holds an item, Ollama cannot be reached
 replies = {}  # path ending → "gate" (wait), an int (fail with this status)
 
@@ -91,20 +92,35 @@ async def translate(text, *args, usage, table_keys=None, **kw):
 
 
 async def refine(text, draft, *args, **kwargs):
-    while "refine" in slow:
-        await asyncio.sleep(.05)
+    if down:
+        raise httpx.ConnectError("refused")
+    refining.append(draft)
+    try:
+        while "refine" in slow:
+            await asyncio.sleep(.05)
+    except asyncio.CancelledError:
+        abandoned.append("refine")
+        raise
     return "روان: " + draft
 
 
-@main.app.middleware("http")
-async def interfere(request, call_next):
-    for ending, answer in list(replies.items()):
-        if request.url.path.endswith(ending):
-            while replies.get(ending) == "gate":
-                await asyncio.sleep(.05)
-            if isinstance(answer, int):
-                return JSONResponse({"detail": "test-failure"}, status_code=answer)
-    return await call_next(request)
+class Interfere:
+    """Holds or fails chosen requests. Not `@app.middleware("http")`, see FailTwice."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        for ending, answer in list(replies.items()):
+            if scope["type"] == "http" and scope["path"].endswith(ending):
+                while replies.get(ending) == "gate":
+                    await asyncio.sleep(.05)
+                if isinstance(answer, int):
+                    return await JSONResponse({"detail": "test-failure"}, status_code=answer)(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+main.app.add_middleware(Interfere)
 
 
 class Browser:
@@ -403,8 +419,10 @@ def menu(ws, url, path):
     slow.append("refine")
     choose("روان‌سازی صفحه")
     b.says("در حال روان‌سازی", ".dock")
+    wait(lambda: refining)
     b.press("توقف")
     b.done()
+    wait(lambda: "refine" in abandoned)  # The model is free before anything else starts.
     slow.clear()
     b.silent("روان:", ".book-rows")
     choose("روان‌سازی صفحه")
@@ -720,6 +738,75 @@ def states(ws, url, path):
     b.check("document.querySelectorAll('.book-rows textarea').length === 2")
     print("editing the page OK", flush=True)
 
+    # An interrupted paragraph offers no new translation while its text box is open:
+    # that would raise the revision and leave the typed text without a way to be saved.
+    second = "document.querySelectorAll('[data-pid]')[1]"
+    labels = f"Array.from({second}.querySelectorAll('.pair-state button')).map(x => x.innerText.trim())"
+
+    def close_editors():
+        while b.js("!!document.querySelector('.book-rows textarea')"):
+            left = b.js("document.querySelectorAll('.book-rows textarea').length")
+            b.press("انصراف", "document.querySelector('.book-rows')")
+            b.check(f"document.querySelectorAll('.book-rows textarea').length === {left - 1}")
+
+    def edit_page():
+        b.press("کارهای صفحه")
+        b.press("ویرایش صفحه")
+        b.check("document.querySelectorAll('.book-rows textarea').length === 4")
+
+    close_editors()
+    slow.append(SHORT)
+    b.click("[data-pid]", 1)
+    b.press("از اول", second)
+    b.press("ترجمهٔ دوباره", "document.querySelector('[role=alertdialog]')")
+    b.says("نیمهٔ اول", ".pair.running")
+    b.press("توقف")
+    b.says("متوقف شد", "[data-pid]:nth-of-type(2)")
+    slow.clear()
+    b.done()
+    edit_page()
+    assert b.js(labels) == ["ذخیرهٔ ویرایش", "انصراف"], ascii(b.js(labels))
+    close_editors()
+    assert b.js(labels) == ["ادامه", "از اول"], ascii(b.js(labels))
+    edit_page()
+    b.type_in(1, "ویرایش پس از توقف")
+    b.press("ذخیرهٔ ویرایش", second)
+    b.check(f"!{second}.querySelector('textarea') && {second}.innerText.includes('ویرایش پس از توقف')")
+    close_editors()
+    print("editing an interrupted paragraph OK", flush=True)
+
+    # An error under a paragraph out of sight brings that paragraph into view, once.
+    in_view = """(() => {const a = document.querySelector('.book-rows [role=alert]')?.getBoundingClientRect(),
+        v = document.querySelector('.book-rows').getBoundingClientRect(); return !!a && a.top >= v.top - 1 && a.bottom <= v.bottom + 1})()"""
+    scroll = "document.querySelector('.book-rows').scrollTop"
+    b.size(1440, 560)
+    b.mode("یک‌درمیان")
+    down.append(1)
+    for start, moves in ((9999, True), (12, False)):
+        b.js(f"{scroll} = {start}")
+        before = b.js(scroll)
+        b.press("کارهای صفحه")
+        b.press("روان‌سازی صفحه")
+        b.says("ollama serve", "[data-pid]:nth-of-type(1) [role=alert]")
+        b.check(in_view)
+        time.sleep(.3)
+        assert (b.js(scroll) != before) == moves, (before, b.js(scroll))
+    b.js(f"{scroll} = 9999")  # The reader may scroll away again.
+    time.sleep(.4)
+    assert not b.js(in_view)
+    down.clear()
+    edit_page()
+    b.type_in(0, "تیتر ویرایش‌شده")
+    b.js(f"document.querySelectorAll('.book-rows textarea')[3].focus(); {scroll} = 9999")
+    replies["/versions"] = 409
+    b.press("ذخیرهٔ همه")
+    b.says("test-failure", "[data-pid]:nth-of-type(1) [role=alert]")
+    b.check(in_view)
+    assert b.js("document.querySelector('.book-rows textarea').value") == "تیتر ویرایش‌شده"
+    assert b.js("document.activeElement === document.querySelectorAll('.book-rows textarea')[3]")
+    replies.clear()
+    print("an error out of sight comes into view OK", flush=True)
+
 
 # Contrast of every visible text in the reader against the nearest solid background.
 CONTRAST = """(() => {
@@ -786,7 +873,49 @@ def narrow(ws, url, path):
     for width in widths:
         b.size(width)
         sound(f"todo-{width}")
+
+    # Pressing the mouse moves nothing, so the click always reaches the paragraph.
+    b.size(700)
+    b.click("[data-pid]", 1)
+    b.says("۱ از ۵ بند", ".dock")
+    b.check("!!Array.from(document.querySelectorAll('.dock .pair-tools')).find(t => t.checkVisibility())")
+    spot = "(() => {const r = document.querySelector('[data-pid]').getBoundingClientRect(); return [r.x + r.width / 2, r.y + 8]})()"
+    x, y = b.js(spot)
+    b.send("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button="left", clickCount=1)
+    time.sleep(.15)
+    assert b.js(spot) == [x, y], (y, b.js(spot))
+    b.send("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button="left", clickCount=1)
+    b.says("تیتر آرام", "[data-pid]")
+    b.says("۲ از ۵ بند", ".dock")
+    b.click("[data-pid] .pair-state button")
+    b.says("سلول", ".destination .pdf-table")
+    b.says("۳ از ۵ بند", ".dock")
     b.size(1440)
+    print("one real click translates in a narrow window OK", flush=True)
+
+    # Both menus of the top row open inside the reader, also after the row wraps.
+    outside = """(s => {const r = document.querySelector(s).getBoundingClientRect(),
+        m = document.querySelector('main').getBoundingClientRect();
+        return r.left >= m.left - 1 && r.right <= m.right + 1 && r.left >= 0 && r.right <= innerWidth ? '' : [r.left, r.right, m.left, m.right].join()})"""
+
+    def menus_fit(width):
+        b.size(width)
+        for name, box in (("کارهای صفحه", ".reader-top [role=menu]"), ("تنظیمات متن", ".reader-top [role=dialog]")):
+            b.press(name)
+            b.check(f"!!document.querySelector('{box}')")
+            assert b.js(f"{outside}('{box}')") == "", (width, box, b.js(f"{outside}('{box}')"))
+            b.key("Escape")
+            b.check(f"!document.querySelector('{box}')")
+
+    for width in widths:
+        menus_fit(width)
+    b.size(1440)
+    b.press("گفتگو با متن")
+    for width in (1010, 1090):
+        menus_fit(width)
+    b.size(1440)
+    b.press("بستن گفتگو")
+    print("both menus open inside the reader OK", flush=True)
     slow.append("Every translator")
     b.press("ترجمهٔ صفحه")
     b.says("نیمهٔ اول", ".pair.running")
@@ -875,7 +1004,7 @@ if __name__ == "__main__":
     if unknown := set(chosen) - set(PARTS):
         sys.exit("Unknown part: " + ", ".join(unknown))
     for name in chosen:
-        for state in (asked, abandoned, slow, down, replies):
+        for state in (asked, abandoned, refining, slow, down, replies):
             state.clear()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
             run(Path(temp), PARTS[name])

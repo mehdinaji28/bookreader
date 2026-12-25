@@ -57,6 +57,7 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
   const container = useRef(null);
   const [fitPage, setFitPage] = useState(false);
   const pendingJump = useRef('');
+  const pressing = useRef(false);
   // A PDF page has an image. While the page loads, the book keeps its shape.
   const hasImage = pageData ? Boolean(pageData.image) : props.pdf;
   const image = mode === 'side' && hasImage && view === 'image';
@@ -139,6 +140,20 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
   useEffect(() => {
     if (ready && !loading) restoreSelection();
   }, [mode, ready, page, image, loading]);
+
+  // Work on the whole page can fail at a paragraph out of sight. Its error comes into view
+  // once; the focus stays where it is. The dialog of one paragraph shows its own error.
+  const showFailure = useEffectEvent(() => {
+    if (!editor) container.current?.querySelector('.pair-error')?.scrollIntoView({ block: 'nearest' });
+  });
+  const failureShown = useRef(false);
+  useEffect(() => {
+    if (!error) failureShown.current = false;
+    else if (failedId && !failureShown.current) {
+      failureShown.current = true;
+      showFailure();
+    }
+  }, [failedId, error]);
 
   function updateDraft(row, value, single = false) {
     setDrafts(old => {
@@ -256,6 +271,13 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     translate(request.id, 'restart', request.revisions);
   }
 
+  // The focus comes with the mouse press. Selecting the paragraph then could move it from
+  // under the pointer before the release, and the click would be lost.
+  function press() {
+    pressing.current = true;
+    setTimeout(() => { pressing.current = false; });
+  }
+
   // The pressed button may disappear with its work. The paragraph keeps the focus.
   function act(row, work) {
     container.current.querySelector('[data-pid="' + row.paragraph_id + '"]').focus({ preventScroll: true });
@@ -277,7 +299,8 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
   // The status of a paragraph stands under it, selected or not.
   function stateView(row) {
     const id = row.paragraph_id;
-    const interrupted = ['failed', 'stopped'].includes(row.state);
+    // A new translation under an open text box would make its typed text impossible to save.
+    const interrupted = ['failed', 'stopped'].includes(row.state) && !draft(row);
     if (busy?.id === id) {
       if (row.partial && !busy.action) return null;
       return <div className="pair-state">{busy.action === 'refine' ? 'در حال روان‌سازی…' : busy.action ? 'در حال ذخیره…' :
@@ -291,9 +314,9 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
       {!interrupted && message && <button type="button" onClick={() => act(row, retry)}>بازخوانی</button>}
     </>;
     if (message) return <div role="alert" className="pair-error">
-      <b>{row.state === 'failed' ? 'ترجمه کامل نشد.' : 'انجام نشد.'}</b>{' '}
+      <b>{interrupted && row.state === 'failed' ? 'ترجمه کامل نشد.' : 'انجام نشد.'}</b>{' '}
       {message.split('ollama serve').flatMap((part, i) => i ? [<code key={i} dir="ltr">ollama serve</code>, part] : [part])}
-      {row.text && row.state === 'failed' && ' متن قبلی حفظ شد.'}
+      {interrupted && row.text && row.state === 'failed' && ' متن قبلی حفظ شد.'}
       <div className="pair-state">{buttons}</div>
     </div>;
     if (interrupted) return <div className={'pair-state' + (row.state === 'failed' ? ' bad' : '')}>
@@ -361,8 +384,10 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     const single = image || mode === 'only' || (mode === 'inter' && table && !readable(row));
     return <section key={id} data-pid={id} tabIndex={0} aria-label={'بند ' + fa(i+1)}
       className={'pair' + (active === id ? ' active' : '') + (busy?.id === id ? ' running' : '')}
-      onFocus={() => setActive(id)}
+      onMouseDown={press}
+      onFocus={() => { if (!pressing.current) setActive(id); }}
       onClick={e => {
+        setActive(id);
         if (!e.target.closest('button,textarea,summary,a') && !window.getSelection()?.toString().trim()) activate(row);
       }}
       onKeyDown={e => {

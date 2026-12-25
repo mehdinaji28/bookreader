@@ -57,12 +57,21 @@ async def generate(*args, usage, **kw):
     usage.finish({"done_reason": "stop"})
 
 
-@main.app.middleware("http")
-async def fail_twice(request, call_next):
-    if request.method == "DELETE" and delete_errors:
-        code = delete_errors.pop(0)
-        return JSONResponse({"detail": f"test-{code}"}, status_code=code)
-    return await call_next(request)
+class FailTwice:
+    """Not `@app.middleware("http")`: that one hides a dropped request from the app."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        app = self.app
+        if scope["type"] == "http" and scope["method"] == "DELETE" and delete_errors:
+            code = delete_errors.pop(0)
+            app = JSONResponse({"detail": f"test-{code}"}, status_code=code)
+        await app(scope, receive, send)
+
+
+main.app.add_middleware(FailTwice)
 
 
 def wait(read, seconds=8):

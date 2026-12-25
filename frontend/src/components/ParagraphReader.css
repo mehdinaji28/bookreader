@@ -43,7 +43,8 @@
 .paragraph-reader { container-type: inline-size; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px }
 .reader-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px }
 .reader-top > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
-.reader-top > div:last-child { gap: 6px }
+/* Its menus open towards the right, so this group stays at the left also on a line of its own. */
+.reader-top > div:last-child { gap: 6px; margin-inline-start: auto }
 .reader-alert {
   padding: 8px 14px; border: 1px solid var(--danger-line); border-radius: 10px;
   background: var(--danger-soft); color: var(--danger); font-size: 13px; line-height: 1.9;
