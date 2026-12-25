@@ -1,9 +1,10 @@
 """Translate addressed text cells and commit only a complete, validated grid."""
+from collections import Counter
 import json
 import re
 
 from . import ollama_service as ollama
-from .markers import restore_markers
+from .markers import restore_markers, spelled
 from .paragraphs import QUANTITY, has_letters, has_words, text_cells
 from .translation_repository import Version
 
@@ -22,6 +23,25 @@ def _normalize(number):
     compact = "".join(number.translate(_DIGITS).split())
     # Compare .5 and 0.5 equally, without changing the saved source spelling.
     return re.sub(r"^([+-]?)\.", r"\g<1>0.", compact)
+
+
+def _quantities(value, original):
+    """The quantities of a translated cell that must match the numbers of its source.
+
+    A model can write a number word of the source as a digit, as in Phase one.
+    """
+    found = list(QUANTITY.finditer(value))
+    extra = Counter(map(_normalize, (m[0] for m in found)))
+    extra -= Counter(map(_normalize, QUANTITY.findall(original)))
+    worded = {n: min(count, spelled(int(n), original)) for n, count in extra.items() if n.isdecimal()}
+    kept = []
+    for match in found:
+        number = _normalize(match[0])
+        if worded.get(number):
+            worded[number] -= 1
+        else:
+            kept.append(match)
+    return kept
 
 
 class CellError(ollama.OllamaError):
@@ -53,11 +73,14 @@ def validate_cells(raw, source):
             continue
         value = restore_markers(original, value, cell=True)
         numbers = QUANTITY.findall(original)
-        if list(map(_normalize, numbers)) != list(map(_normalize, QUANTITY.findall(value))):
+        value = value.strip()
+        found = _quantities(value, original)
+        if list(map(_normalize, numbers)) != [_normalize(match[0]) for match in found]:
             errors.append((key, "مدل مقدار عددی یا واحد سلول را تغییر داد"))
             continue
-        originals = iter(numbers)
-        valid[key] = QUANTITY.sub(lambda _: next(originals), value.strip())
+        for match, number in zip(reversed(found), reversed(numbers)):
+            value = value[:match.start()] + number + value[match.end():]
+        valid[key] = value
     if errors:
         key, reason = errors[0]
         r, c = re.match(r"r(\d+)c(\d+)", key).groups()

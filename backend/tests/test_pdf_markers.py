@@ -222,3 +222,34 @@ def test_raised_label_beside_a_font_with_a_deep_box(client, tmp_path):
         run(page, x, 95.5, "7", 7)
 
     assert sources(client, tmp_path, draw) == ["Small tools are useful.⁷"]
+
+
+@pytest.mark.parametrize("source,text,expected", [
+    ("Carbon dioxide is rising fast.²", "CO2 به سرعت در حال افزایش است.", "CO2 به سرعت در حال افزایش است.²"),
+    ("Hydrogen fuel² is clean.", "سوخت H2 پاک است.", "سوخت H2 پاک است.²"),
+    ("The group two² is here.", "گروه2 اینجاست.", "گروه2 اینجاست.²"),
+    ("The BERT² model works.", "مدل BERT2 کار می‌کند.", "مدل BERT² کار می‌کند."),
+    ("Paper cards² work.", "کارت2 کار می‌کند.", "کارت² کار می‌کند."),
+])
+def test_real_digit_is_not_raised(source, text, expected):
+    assert restore_markers(source, text) == expected
+
+
+def test_number_above_a_title_stays_apart(tmp_path):
+    import fitz
+    from services import pdf_markers, pdf_structure
+    wrong = []
+    for title in ("Planning the project", "Small tools for reading", "The first paper", "How people make lists"):
+        for size in (20, 24, 28):
+            for label in (10, 12, 14):
+                for lift in (14, 18, 22, 25, 28, 32):
+                    with fitz.open() as pdf:
+                        page = pdf.new_page(width=600, height=800)
+                        run(page, 300 - fitz.get_text_length(title, fontsize=size) / 2, 200, title, size)
+                        run(page, 300 - fitz.get_text_length("3", fontsize=label) / 2, 200 - lift, "3", label)
+                        result = pdf_structure.extract(page)
+                        pdf_markers.attach_markers(page, result)
+                    texts = [line.text.strip() for block in result.blocks for line in block.lines]
+                    if sorted(texts) != sorted([title, "3"]):
+                        wrong.append((title, size, label, lift, texts))
+    assert wrong == []

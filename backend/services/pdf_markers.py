@@ -1,5 +1,6 @@
 """Attach small raised note labels to the word they belong to, before any grouping."""
 from dataclasses import replace
+from itertools import accumulate
 
 import fitz
 
@@ -22,7 +23,7 @@ def _place(label, host, lift):
     before = host.bbox[0] - label.bbox[2]
     if small and -.3 * size <= after <= .3 * size:
         return 0, abs(after)
-    if small and after < 0 and before < 0:
+    if small and after < 0 and before < 0 and lift <= .9 * size:
         return 1, 0
     # The note itself can open with a label as large as its small text.
     clearly_raised = lift >= CLEARLY_RAISED * size and label.font_size <= 1.05 * size
@@ -46,6 +47,12 @@ def _position(label, host, rows):
     before = label.bbox[0] - max(c["bbox"][2] for c in left)
     after = min(c["bbox"][0] for c in right) - label.bbox[2]
     if before < -slack or after < -slack:
+        return None
+    # A label has room of its own in the line. A chapter number above a title only
+    # stands over its letters, or over the ordinary space between two of its words.
+    width, free, size = label.bbox[2] - label.bbox[0], before + after, host.font_size
+    spaced = len(left) in accumulate(map(len, host.text.split()))  # Between two words.
+    if free < -.2 * width or spaced and free < .1 * size and free + width <= .3 * size:
         return None
     opens = before > .2 * host.font_size and after < before
     return len(left), opens, before, label.bbox[0], label.bbox[2]

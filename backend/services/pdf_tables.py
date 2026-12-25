@@ -260,8 +260,10 @@ def _spaced_rows(lines, spacing, top, bottom):
         columns = _columns(row, xs)
         titled = any(len(part) == 1 and _is_title(part[0], xs, size) for part in (before, row))
         # A blank line inside a cell leaves the first column empty at an unusual distance.
+        # One other column alone is a row only when no line spacing is that large.
         if titled or {0} < columns or (
-                (columns == {0} or len(columns) >= 2) and any(abs(step - u) <= slack for u in usual)):
+                (columns == {0} or len(columns) >= 2 or step > 1.7 * size)
+                and any(abs(step - u) <= slack for u in usual)):
             result.append(row)
         else:
             result[-1].extend(row)
@@ -589,8 +591,11 @@ def _prefer_ruled(shaded, ruled):
             continue
         found = _filled(cells, merged)
         tall = any(height > 1 for height, _ in merged.values())
+        # A row with one value is real when all of its cells are drawn, even in white.
+        drawn = all(value is not None or merged.get(f"r{r}c{c}") == (0, 0)
+                    for r, row in enumerate(cells) for c, value in enumerate(row))
         if (not tall and sum(n >= 2 for n in found) < sum(n >= 2 for n in counts)
-                or sum(n == 1 for n in found) > sum(n == 1 for n in counts)):
+                or not drawn and sum(n == 1 for n in found) > sum(n == 1 for n in counts)):
             continue
         same = [["".join(plain(value or "").split()) for value in row] for row in cells] == [
             ["".join(plain(value or "").split()) for value in row] for row in grid]

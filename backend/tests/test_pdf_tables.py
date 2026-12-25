@@ -846,6 +846,56 @@ def test_merged_cell_beside_wrapped_cells(client, tmp_path):
         ["Kind", "Name", "Use"], ["Fruit", "Apple\nsmall", "Cakes\npies"], ["", "Pear\nsweet", "Juice\njam"]]
 
 
+@pytest.mark.parametrize("white", [False, True])
+def test_sparse_rows_below_a_coloured_header(client, tmp_path, white):
+    body = [["Name", "Speed", "Notes"], ["Alpha", "10", "good"], ["", "", "see below"],
+            ["Beta", "20", "fine"], ["", "7", ""], ["Gamma", "5", "ok"]]
+
+    def draw(page):
+        if white:
+            for r in range(1, 6):
+                for left, right in ((50, 200), (200, 350), (350, 500)):
+                    page.draw_rect((left, 100 + 22 * r, right, 122 + 22 * r), color=None, fill=(1, 1, 1))
+        tight_table(page, body, 22, shade={0})
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == body
+
+
+@pytest.mark.parametrize("white", [False, True])
+def test_wrapped_line_below_a_coloured_header_stays_in_its_cell(client, tmp_path, white):
+    def draw(page):
+        tops = (100, 122, 156, 178)
+        if white:
+            for top, bottom in zip(tops[1:], (*tops[2:], 200)):
+                for left, right in ((50, 200), (200, 350), (350, 500)):
+                    page.draw_rect((left, top, right, bottom), color=None, fill=(1, 1, 1))
+        tight_table(page, [["Name", "Speed", "Notes"]], 22, shade={0})
+        for y, texts in ((137, ("Alpha", "10", "a longer")), (149, ("", "", "remark")),
+                         (171, ("Beta", "20", "fine")), (193, ("Gamma", "5", "ok"))):
+            for x, text in zip((56, 206, 356), texts):
+                page.insert_text((x, y), text, fontsize=10)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == [["Name", "Speed", "Notes"], ["Alpha", "10", "a longer\nremark"],
+                            ["Beta", "20", "fine"], ["Gamma", "5", "ok"]]
+
+
+@pytest.mark.parametrize("source,answer,saved", [
+    ("Phase one¹", "فاز 1", "فاز 1¹"), ("Group two²", "گروه ۲", "گروه ۲²"), ("The first run¹", "اجرای 1", "اجرای 1¹"),
+    ("Part II²", "بخش 2", "بخش 2²"), ("Two groups of 50¹", "2 گروه 50", "2 گروه 50¹")])
+def test_number_word_in_a_marked_cell(source, answer, saved):
+    from services.table_translation import validate_cells
+    assert validate_cells(json.dumps({"r0c0": answer}), {"r0c0": source}) == {"r0c0": saved}
+
+
+@pytest.mark.parametrize("source,answer", [("Phase one", "فاز 2"), ("Phase one", "فاز 1 و 1"), ("Two groups of 5", "2 گروه")])
+def test_number_word_does_not_allow_another_number(source, answer):
+    from services.table_translation import validate_cells, CellError
+    with pytest.raises(CellError):
+        validate_cells(json.dumps({"r0c0": answer}), {"r0c0": source})
+
+
 def test_random_shaded_tables(tmp_path):
     """Many combinations of colours, spacing and wrapped cells, each with a known answer."""
     from services import pdf_structure, pdf_tables
