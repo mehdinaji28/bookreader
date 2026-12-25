@@ -201,6 +201,11 @@ def fixes(ws, url, path):
     def typed(i, text):
         check(f"document.querySelectorAll('textarea.reading-fa')[{i}]?.value === '{text}'")
 
+    def edit_page():
+        check("document.querySelector('.dock')?.innerText.includes('ترجمه کامل شد')")
+        click("button[aria-label='کارهای صفحه']")
+        press("ویرایش صفحه")
+
     def in_library(n):
         check(f"!document.querySelector('[data-pid]') && document.querySelectorAll('.library-card').length === {n}")
         wait(lambda: not main.documents)
@@ -218,11 +223,11 @@ def fixes(ws, url, path):
         js(f"document.querySelectorAll('[data-pid]')[{i}].click()")
         check(f"document.querySelectorAll('[data-pid]')[{i}].innerText.includes('Synthetic translation.')")
         check("!Array.from(document.querySelectorAll('button')).some(b => b.innerText === 'توقف')")
-    press("ویرایش صفحه")
+    edit_page()
     click("#return-library")  # an untouched editor is not an unsaved edit
     in_library(1)
     click(".library-open")
-    press("ویرایش صفحه")
+    edit_page()
     type_in(0, "First edit.")
     type_in(1, "Second edit.")
     js("document.querySelector('#return-library').focus()")
@@ -260,7 +265,7 @@ def fixes(ws, url, path):
     click("button[aria-label*=قبل]")
     shows("First edit.")
     shows("Second edit.")
-    press("ویرایش صفحه")
+    edit_page()
     type_in(0, "Dropped edit.")
     click("nav button[title=کتابخانه]")
     press("بازگشت بدون ذخیره", dialog)
@@ -376,7 +381,7 @@ def fixes(ws, url, path):
 
     upload(path)
     press("ترجمهٔ صفحه")
-    press("ویرایش صفحه")
+    edit_page()
     assert not js(warns)
     type_in(0, "Kept edit.")
     assert js(warns)
@@ -403,7 +408,7 @@ def fixes(ws, url, path):
     in_library(2)
     open_book()
     shows("Kept edit.")
-    press("ویرایش صفحه")
+    edit_page()
     type_in(0, "Dropped edit.")
     choose(docx)
     press("باز کردن بدون ذخیره", dialog)

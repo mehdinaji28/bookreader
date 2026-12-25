@@ -175,7 +175,7 @@ def exercise(ws, url, path):
     check("document.querySelector('aside[aria-label*=گفتگو]')?.innerText.includes('Mock reply.')")
     print("session release, quick look and chat OK", flush=True)
     # Change the saved entry in a second session while confirmation is open.
-    restart = "Array.from(document.querySelectorAll('.pair.active button')).find(b => b.innerText === 'از اول').click()"
+    restart = "document.querySelector('.pair.active [aria-label=\"ترجمه از اول\"]').click()"
     confirm = "document.querySelector('[role=alertdialog] button').click()"
     js(restart)
     check("!!document.querySelector('[role=alertdialog]')")
@@ -256,13 +256,12 @@ def exercise(ws, url, path):
                 assert entered.wait(5)
                 upload()
                 row = f"document.querySelector('[data-pid=\"{paragraph.paragraph_id}\"]')"
-                button = f"Array.from({row}?.querySelectorAll('button') || []).find(b => b.innerText === 'ترجمهٔ این پاراگراف')"
-                check(f"!!({button})")
+                check(f"!!{row}?.querySelector('.ghost')")  # shown as not translated yet
                 assert service.repo.read(key).state == "translating"
                 if finish_first:
                     release.set()
                     future.result(timeout=5).raise_for_status()
-                js(f"({button}).click()")
+                js(f"{row}.click()")
                 if not finish_first:
                     wait(lambda: len(service.listeners.get(key, ())) == 2)
                     release.set()

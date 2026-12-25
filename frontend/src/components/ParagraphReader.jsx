@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { FiCopy, FiEdit3, FiSquare } from 'react-icons/fi';
+import { FiCheck, FiCopy, FiEdit3, FiMaximize, FiRotateCw, FiSquare } from 'react-icons/fi';
 import useParagraphs, { readable, translatable } from '../lib/useParagraphs';
 import { fa } from '../lib/ui';
 import { changeVersion, recordPosition, errorMessage } from '../services/api';
@@ -8,6 +8,9 @@ import ConfirmDialog from './ConfirmDialog';
 import ReadingDialog from './ReadingDialog';
 import PdfGuide from './PdfGuide';
 import PdfTable from './PdfTable';
+import PageMenu from './PageMenu';
+import ParagraphTools, { Sparkle } from './ParagraphTools';
+import Segmented from './Segmented';
 import './ParagraphReader.css';
 
 // Opening the editor without changing the text leaves nothing to save.
@@ -35,7 +38,7 @@ export default function ParagraphReader(props) {
 function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRef, ...props }) {
   const { page, pageData, loading, language, onSelect, onPage, mode, swapped, view, setView } = props;
   const { preload, setPreload } = props;
-  const { rows, targets, count, complete, busy, error, stop, change, prefetching,
+  const { rows, targets, count, complete, busy, error, errorId, stop, change, prefetching,
     ready, retry, translate } = useParagraphs(props);
   const { active, setActive } = props;
   const { onWorking } = props;
@@ -46,20 +49,30 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
   }, [working, onWorking]);
   const [replacement, setReplacement] = useState(null);
   const [notice, setNotice] = useState(null);
+  useEffect(() => {
+    if (!notice?.brief) return undefined;
+    const timer = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(timer);
+  }, [notice]);
   const container = useRef(null);
   const [fitPage, setFitPage] = useState(false);
   const pendingJump = useRef('');
-  const image = mode === 'side' && pageData?.image && view === 'image';
+  // A PDF page has an image. While the page loads, the book keeps its shape.
+  const hasImage = pageData ? Boolean(pageData.image) : props.pdf;
+  const image = mode === 'side' && hasImage && view === 'image';
   const empty = !loading && ready && !rows.length;
   const draftKey = row => language + ':' + row.paragraph_id;
   const draft = row => drafts[draftKey(row)];
   const editing = rows.some(r => draft(r));
+  const pageDrafts = rows.filter(r => draft(r) && !draft(r).single);
   const editor = rows.find(row => draft(row)?.single);
   const prose = targets.filter(r => r.block_kind !== 'table');
   const stopped = targets.some(r => r.state === 'stopped' || r.state === 'failed');
   const disabled = busy || !targets.length || editing || loading;
   const selected = rows.find(row => row.paragraph_id === active)?.paragraph_id;
   const runningId = !busy?.action && !busy?.background ? busy?.id : null;
+  // An error of one paragraph is shown under it, any other error above the sheet.
+  const failedId = error && rows.some(r => r.paragraph_id === errorId) ? errorId : null;
   const { docId } = props;
   const translationDir = ['fa', 'ar'].includes(language) ? 'rtl' : 'ltr';
 
@@ -192,6 +205,10 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     return true;
   }
 
+  async function savePage() {
+    for (const row of rows) if (draft(row) && !await save(row)) break;
+  }
+
   async function refinePage() {
     for (const row of prose) {
       if (row.kind === 'edited') continue;
@@ -202,7 +219,7 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
   async function copy(text) {
     try {
       await navigator.clipboard.writeText(text);
-      setNotice({ page, message: 'کپی شد' });
+      setNotice({ page, message: 'کپی شد', brief: true });
     } catch { setNotice({ page, message: 'متن را انتخاب و کپی کنید.' }); }
   }
 
@@ -239,118 +256,176 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     translate(request.id, 'restart', request.revisions);
   }
 
+  // The pressed button may disappear with its work. The paragraph keeps the focus.
+  function act(row, work) {
+    container.current.querySelector('[data-pid="' + row.paragraph_id + '"]').focus({ preventScroll: true });
+    work();
+  }
+
+  function toolsFor(row, inBar) {
+    const translating = busy?.id === row.paragraph_id && !busy.action;
+    if (!row.text || !readable(row) || draft(row) || translating) return null;
+    return <ParagraphTools row={row} translatable={translatable(row)} busy={!!busy} inBar={inBar} actions={{
+      undo: () => act(row, () => change(row, 'undo')),
+      edit: () => act(row, () => updateDraft(row, row.text, true)),
+      refine: () => act(row, () => change(row, 'refine')),
+      copy: () => copy(row.text),
+      restart: () => act(row, () => restart(row)),
+    }} />;
+  }
+
+  // The status of a paragraph stands under it, selected or not.
+  function stateView(row) {
+    const id = row.paragraph_id;
+    const interrupted = ['failed', 'stopped'].includes(row.state);
+    if (busy?.id === id) {
+      if (row.partial && !busy.action) return null;
+      return <div className="pair-state">{busy.action === 'refine' ? 'در حال روان‌سازی…' : busy.action ? 'در حال ذخیره…' :
+        row.state === 'translating' ? 'در حال ترجمه…' : 'در صف ترجمه'}</div>;
+    }
+    const message = failedId === id && !editor ? error : '';
+    const buttons = <>
+      {interrupted && <button type="button" disabled={!!busy} onClick={() => act(row, () => resume(row))}>
+        {row.partial ? 'ادامه' : 'تلاش دوباره'}</button>}
+      {interrupted && <button type="button" disabled={!!busy} onClick={() => act(row, () => restart(row))}>از اول</button>}
+      {!interrupted && message && <button type="button" onClick={() => act(row, retry)}>بازخوانی</button>}
+    </>;
+    if (message) return <div role="alert" className="pair-error">
+      <b>{row.state === 'failed' ? 'ترجمه کامل نشد.' : 'انجام نشد.'}</b>{' '}
+      {message.split('ollama serve').flatMap((part, i) => i ? [<code key={i} dir="ltr">ollama serve</code>, part] : [part])}
+      {row.text && row.state === 'failed' && ' متن قبلی حفظ شد.'}
+      <div className="pair-state">{buttons}</div>
+    </div>;
+    if (interrupted) return <div className={'pair-state' + (row.state === 'failed' ? ' bad' : '')}>
+      {row.state === 'stopped' ? 'متوقف شد' : row.text ? 'ترجمهٔ این بند کامل نشد. متن قبلی حفظ شد.' : 'ترجمه کامل نشد'}
+      {buttons}
+    </div>;
+    if (row.block_kind === 'table' && !row.text && translatable(row)) return <div className="pair-state">
+      <button type="button" disabled={!!busy} onClick={() => act(row, () => activate(row))}>ترجمهٔ جدول</button></div>;
+    return null;
+  }
+
+  function editView(row, i) {
+    return <div>
+      <label><span>بند {fa(i + 1)}</span>
+        <textarea aria-label={'ویرایش بند ' + fa(i + 1)} dir="auto" rows={2} className="reading-fa"
+          value={draft(row).value} onChange={e => updateDraft(row, e.target.value)} /></label>
+      <div className="pair-state">
+        <button type="button" disabled={!!busy || !draft(row).value.trim()} onClick={() => act(row, () => save(row))}>ذخیرهٔ ویرایش</button>
+        <button type="button" onClick={() => act(row, () => updateDraft(row))}>انصراف</button>
+      </div>
+      {stateView(row)}
+    </div>;
+  }
+
+  function translationView(row, originalTable) {
+    const live = busy?.id === row.paragraph_id && !busy.action;
+    if (row.block_kind === 'table') {
+      if (row.translated_cells) return <PdfTable row={row} translationDir={translationDir} />;
+      // Where the original is not beside or above it, the table keeps its own form.
+      return (image || mode === 'only') && originalTable;
+    }
+    const partial = live || !row.text ? row.partial : '';
+    if (!partial && (live || !row.text)) return <div role="img" aria-label="ترجمه نشده" className="ghost">
+      <i /><i style={{ width: 35 + row.source.length % 50 + '%' }} /></div>;
+    return <div dir={translationDir} className={'reading-fa ' + row.block_kind}>
+      {partial || row.kind === 'edited' ?
+        <span className={'whitespace-pre-wrap' + (live ? ' live' : '')}>{partial || row.text}</span>
+        : <ReactMarkdown disallowedElements={['img']}>{row.text}</ReactMarkdown>}
+    </div>;
+  }
+
   function rowView(row, i) {
     const id = row.paragraph_id;
-    const running = busy?.id === id;
-    const shared = row.pages.length > 1;
-    const canTranslate = translatable(row);
     const table = row.block_kind === 'table';
     const originalTable = table && <PdfTable row={row} image={pageData?.image} />;
-    const interrupted = ['failed', 'stopped'].includes(row.state);
-    const live = running && !busy.action;
+    const before = row.pages.findLast(n => n < page);
+    const after = row.pages.find(n => n > page);
+    const link = (number, text) => number && <button type="button" className="shared"
+      onClick={() => { pendingJump.current = id; setActive(id); onPage(number); }}>{text} صفحهٔ {fa(number)}</button>;
     const source = <div className="cell origin" key="source">
-      {shared && <small>{row.pages[0] === page ? 'ادامه در صفحهٔ ' + fa(row.pages[1]) : 'ادامه از صفحهٔ ' + fa(row.pages[0])}</small>}
       {table ? originalTable :
         <div dir="auto" className={'reading-src whitespace-pre-wrap ' + row.block_kind}>{row.source}</div>}
     </div>;
     const destination = <div className="cell destination" key="translation">
-      {shared && <div className="pair-tools">
-        <span>ترجمهٔ مشترک</span>
-        {row.pages.map(n => <button key={n} disabled={n === page} aria-label={'رفتن به صفحهٔ ' + fa(n)}
-          onClick={() => { pendingJump.current = id; setActive(id); onPage(n); }}>{fa(n)}</button>)}
-      </div>}
-      {!readable(row) ? <pre dir="auto" className="whitespace-pre-wrap">{row.source}</pre> :
-        draft(row) && !draft(row).single ? <div>
-          <textarea aria-label={'ویرایش بند ' + fa(i+1)} dir="auto" rows={4} className="reading-fa"
-            value={draft(row).value} onChange={e => updateDraft(row, e.target.value)} />
-          <div className="pair-tools">
-            <button disabled={!!busy || !draft(row).value.trim()} onClick={() => save(row)}>ذخیرهٔ ویرایش</button>
-            <button onClick={() => updateDraft(row)}>انصراف</button>
-          </div>
-        </div> : <>
-          {table ? (row.translated_cells ? <PdfTable row={row} translationDir={translationDir} /> :
-            (image || mode === 'only') && originalTable) :
-          <div dir={translationDir} className={'reading-fa ' + row.block_kind}>
-            {live || (!row.text && row.partial) ? <span className="whitespace-pre-wrap">{row.partial}</span>
-              : row.kind === 'edited' ? <span className="whitespace-pre-wrap">{row.text}</span>
-              : <ReactMarkdown disallowedElements={['img']}>{row.text}</ReactMarkdown>}
-          </div>}
-          {interrupted && row.text && row.partial && !running && <details>
+      {link(before, 'ادامه از')}
+      {!readable(row) ? originalTable || <pre dir="auto" className="reading-src whitespace-pre-wrap">{row.source}</pre> :
+        draft(row) && !draft(row).single ? editView(row, i) : <>
+          {translationView(row, originalTable)}
+          {['failed', 'stopped'].includes(row.state) && row.text && row.partial && busy?.id !== id && <details>
             <summary>پیش‌نویس نیمه‌کاره</summary>{row.partial}</details>}
-          <div className="pair-tools">
-            {running ? <>
-              <span>{busy.action === 'refine' ? 'در حال روان‌سازی…' : busy.action ? 'در حال ذخیره…' :
-                row.state === 'translating' ? 'در حال ترجمه…' : 'در صف ترجمه'}</span>
-              {!busy.action && <button onClick={stop}>توقف</button>}
-            </> : <>
-              {interrupted && <><span className={row.state === 'failed' ? 'text-danger' : ''}>
-                {row.state === 'failed' ? 'ترجمه کامل نشد' : 'متوقف شد'}</span>
-                <button disabled={!!busy} onClick={() => resume(row)}>{row.partial ? 'ادامه' : 'تلاش دوباره'}</button>
-              </>}
-              {!row.text && !interrupted && <button disabled={!!busy} onClick={() => activate(row)}>
-                {busy?.number === page && !busy.id ? 'در صف ترجمه' : table ? 'ترجمهٔ جدول' : row.block_kind === 'heading' ? 'ترجمهٔ تیتر' : 'ترجمهٔ این پاراگراف'}
-              </button>}
-              {row.text && <>
-                {row.kind !== 'raw' && <strong>{row.kind === 'edited' ? 'ویرایش‌شده' : 'روان‌شده'}</strong>}
-                {!table && <button disabled={!!busy} onClick={() => updateDraft(row, row.text, true)}><FiEdit3/> ویرایش</button>}
-                {canTranslate && !table && <button disabled={!!busy} onClick={() => change(row, 'refine')}>روان‌تر کن</button>}
-                {row.can_undo && <button disabled={!!busy} onClick={() => change(row, 'undo')}>برگرداندن</button>}
-                <button aria-label="کپی ترجمهٔ بند" onClick={() => copy(row.text)}><FiCopy/></button>
-              </>}
-              {canTranslate && (row.text || interrupted) && <button disabled={!!busy} onClick={() => restart(row)}>از اول</button>}
-            </>}
-          </div>
+          {stateView(row)}
         </>}
+      {link(after, 'ادامه در')}
     </div>;
+    const single = image || mode === 'only' || (mode === 'inter' && table && !readable(row));
     return <section key={id} data-pid={id} tabIndex={0} aria-label={'بند ' + fa(i+1)}
-      className={'pair' + (active === id ? ' active' : '')}
-      data-mark={image ? runningId === id ? 'running' : selected === id ? 'reading' : '' : undefined}
-      onFocus={image ? undefined : () => setActive(id)}
+      className={'pair' + (active === id ? ' active' : '') + (busy?.id === id ? ' running' : '')}
+      onFocus={() => setActive(id)}
       onClick={e => {
         if (!e.target.closest('button,textarea,summary,a') && !window.getSelection()?.toString().trim()) activate(row);
       }}
       onKeyDown={e => {
         if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); activate(row); }
       }}>
-      {table && !readable(row) ? <div className="cell col-span-full">{originalTable}</div> :
-        image || mode === 'only' ? destination : swapped && mode === 'side' ? [destination,source] : [source,destination]}
+      {single ? destination : swapped && mode === 'side' ? [destination, source] : [source, destination]}
+      {active === id && toolsFor(row)}
     </section>;
   }
 
-  const originalFirst = !swapped || mode !== 'side';
-  const originLabel = 'متن اصلی · صفحهٔ ' + fa(page);
+  const spread = mode === 'side' && !image;
   const translatedLabel = 'ترجمهٔ ' + props.languageLabel;
-  return <div className={'paragraph-reader flex flex-col flex-1 gap-2 ' + (image ? 'min-h-0' : 'min-h-[360px]')}>
-    <div className="flex items-center flex-wrap justify-between gap-2 text-sm">
-      <div className="flex items-center flex-wrap gap-2">
-        {mode === 'side' && pageData?.image && <button onClick={() => setView(image ? 'text' : 'image')}>
-          {image ? 'متن' : 'تصویر صفحه'}</button>}
-        {image && <button aria-pressed={fitPage} onClick={() => setFitPage(value => !value)}>
-          {fitPage ? 'عرض صفحه' : 'کل صفحه'}
-        </button>}
-        <button type="button" role="switch" aria-checked={preload}
-          title="وقتی می‌خوانید، صفحهٔ بعد در پس‌زمینه ترجمه می‌شود"
-          onClick={() => setPreload(value => !value)}>
-          <span aria-hidden="true" dir="ltr"
-            className={'flex items-center w-[34px] h-5 p-[3px] rounded-full ' + (preload ? 'bg-accent justify-end' : 'bg-muted')}>
-            <span className="size-3.5 rounded-full bg-surface" />
-          </span>
-          پیش‌ترجمهٔ صفحهٔ بعد
-        </button>
-        {(prefetching || busy?.background) && <small>پیش‌ترجمهٔ صفحهٔ {fa(prefetching || busy.number)}</small>}
+  const heads = mode === 'inter' ? ['متن اصلی و ' + translatedLabel] : !spread ? [translatedLabel] :
+    swapped ? [translatedLabel, 'متن اصلی'] : ['متن اصلی', translatedLabel];
+
+  // The bar: what the main button does now, and one short text about the page.
+  const total = fa(targets.length);
+  const received = ready && !loading;
+  const saving = Boolean(busy?.action) && busy.action !== 'refine';
+  const position = busy && !busy.action ? targets.findIndex(r => r.paragraph_id === busy.id) : -1;
+  const finished = received && complete && !busy && !pageDrafts.length;
+  const stoppable = busy && !saving;
+  const translating = received && targets.length > 0 && !complete;
+  let status = '';
+  if (busy?.action) status = saving ? 'در حال ذخیره…' : 'در حال روان‌سازی…';
+  else if (busy && busy.number !== page) status = 'صفحهٔ ' + fa(busy.number) + ' در حال ترجمه';
+  else if (busy) status = position < 0 ? 'در صف ترجمه' : 'بند ' + fa(position + 1) + ' از ' + total + ' در حال ترجمه';
+  else if (loading || (!ready && !error)) status = 'در حال دریافت…';
+  else if (pageDrafts.length) status = fa(pageDrafts.length) + ' بند در حال ویرایش';
+  else if (ready && targets.length && !complete) {
+    const share = fa(count) + ' از ' + total + ' بند';
+    status = !stopped ? share + ' ترجمه شده' : (targets.some(r => r.state === 'failed') ? 'ناتمام · ' : 'متوقف · ') + share;
+  }
+
+  const untouched = complete && !editing && !busy;
+  const pageActions = [
+    { label: 'کپی ترجمهٔ صفحه', icon: FiCopy, disabled: !count,
+      onSelect: () => copy(rows.map(r => readable(r) ? r.text : r.source).filter(Boolean).join('\n\n')) },
+    { label: 'ویرایش صفحه', icon: FiEdit3, disabled: !untouched || !prose.length,
+      onSelect: () => prose.forEach(r => updateDraft(r, r.text)) },
+    { label: 'روان‌سازی صفحه', hint: 'بندهای ویرایش‌شده حفظ می‌شوند', icon: Sparkle,
+      disabled: !untouched || prose.every(r => r.kind === 'edited'), onSelect: refinePage },
+    { label: 'ترجمهٔ دوبارهٔ صفحه…', icon: FiRotateCw, disabled: !untouched, separated: true, onSelect: () => restart() },
+  ];
+  const menuNote = !complete ? 'کارهای خاکستری پس از کامل شدن ترجمهٔ صفحه فعال می‌شوند.' :
+    editing ? 'کارهای خاکستری پس از بستن ویرایش‌ها فعال می‌شوند.' :
+    busy ? 'کارهای خاکستری پس از پایان کار فعلی فعال می‌شوند.' : '';
+  const selectedRow = rows.find(r => r.paragraph_id === selected);
+
+  return <div className="paragraph-reader">
+    <div className="reader-top">
+      <div>
+        {props.modes}
+        {mode === 'side' && hasImage && <Segmented label="متن اصلی به شکل" value={view} onChange={setView}
+          options={[['image', 'تصویر صفحه'], ['text', 'متن']]} />}
       </div>
-      <div className="flex flex-wrap gap-2 items-center">
-        {count > 0 && <button onClick={() => copy(rows.map(r => readable(r) ? r.text : r.source).filter(Boolean).join('\n\n'))}>
-          <FiCopy/> کپی صفحه</button>}
-        {complete && !editing && prose.length > 0 && <button disabled={!!busy} onClick={() => prose.forEach(r => updateDraft(r, r.text))}>ویرایش صفحه</button>}
-        {complete && !editing && prose.some(r => r.kind !== 'edited') &&
-          <button disabled={!!busy} title="بندهای ویرایش‌شده حفظ می‌شوند" onClick={refinePage}>روان‌سازی صفحه</button>}
-        {complete && !editing && <button disabled={!!busy} onClick={() => restart()}>ترجمهٔ دوباره</button>}
-        {editing && <button disabled={!!busy || rows.some(r => draft(r) && !draft(r).value.trim())}
-          onClick={async () => { for (const r of rows) if (draft(r) && !await save(r)) break; }}>ذخیرهٔ همه</button>}
-        {busy ? <button className="primary" onClick={stop}><FiSquare/> توقف</button>
-          : <button className="primary" disabled={!!disabled || complete} onClick={() => translate()}>
-            {complete ? 'ترجمه کامل شد' : stopped ? 'ادامهٔ صفحه' : 'ترجمهٔ صفحه'}</button>}
+      <div>
+        {image && <button type="button" aria-label="نمایش کل صفحه" aria-pressed={fitPage}
+          title={fitPage ? 'عرض صفحه' : 'کل صفحه'} onClick={() => setFitPage(value => !value)}
+          className="size-9 grid place-items-center rounded-lg text-ink-2 hover:bg-sunken aria-pressed:bg-sunken">
+          <FiMaximize size={17} aria-hidden="true" /></button>}
+        {props.tools}
+        <PageMenu items={pageActions} note={menuNote} />
       </div>
     </div>
     {editor && <ReadingDialog
@@ -375,30 +450,62 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
         confirmRestart(replacement);
         setReplacement(null);
       }} />
-    {props.pageError && <div role="alert" className="bg-danger-soft text-danger rounded-lg px-3 py-2 text-sm">
+    {props.pageError && <div role="alert" className="reader-alert">
       {props.pageError} <button type="button" onClick={props.retryPage}>تلاش دوباره برای دریافت صفحه</button>
     </div>}
-    {error && !editor && <div role="alert" className="bg-danger-soft text-danger rounded-lg px-3 py-2 text-sm">
-      {error} <button onClick={retry}>بازخوانی</button></div>}
-    <div className={'book-shell ' + (image ? 'image-view' : mode)}>
-      {image && <PdfGuide key={page} src={pageData.image} label={originLabel} rows={rows} fitPage={fitPage}
-        reading={selected} running={runningId} jump={jump} swapped={swapped} />}
-      <article ref={container} className="book-rows" aria-label="مطالعهٔ دوزبانه" onMouseUp={selectText}>
-        {mode === 'only' && <div className="pair heads"><div>{translatedLabel}</div></div>}
-        {mode === 'side' && !image && <div className="pair heads">
-          <div>{originalFirst ? originLabel : translatedLabel}</div>
-          <div>{originalFirst ? translatedLabel : originLabel}</div>
-        </div>}
-        {!ready ? <div className="p-6">{error ? 'صفحه دریافت نشد.' : 'در حال دریافت متن…'}</div>
-          : empty ? <div className="p-6">در این صفحه متنی پیدا نشد.</div> : rows.map(rowView)}
-      </article>
+    {error && !editor && !failedId && <div role="alert" className="reader-alert">
+      {error} <button type="button" onClick={retry}>بازخوانی</button></div>}
+    <div className={'book-shell ' + (image ? 'image-view' : mode) + (swapped ? ' swap' : '')}>
+      {image && <div className="sheet photo">
+        {pageData && <PdfGuide key={page} src={pageData.image} label={'متن اصلی · صفحهٔ ' + fa(page)} rows={rows}
+          fitPage={fitPage} reading={selected} running={runningId} jump={jump} />}
+      </div>}
+      <div className={'sheet' + (spread ? ' spread' : '')}>
+        <div className="sheet-head">{heads.map(text => <span key={text} className={text === translatedLabel ? 'translated' : undefined}>{text}</span>)}</div>
+        <article ref={container} className="book-rows" aria-label="مطالعهٔ دوزبانه" onMouseUp={selectText}>
+          {!ready ? (error ? <p className="sheet-empty">صفحه دریافت نشد.</p> : <div className="sheet-loading">
+            {[[100, 70], [100, 92, 40]].map((lines, i) => <div key={i} className="ghost" aria-hidden="true">
+              {lines.map(width => <i key={width} style={{ width: width + '%' }} />)}</div>)}
+            <span>در حال دریافت متن…</span></div>)
+            : empty ? <p className="sheet-empty"><b>در این صفحه متنی پیدا نشد</b>
+              {hasImage && 'شاید فقط عکس دارد. تصویر صفحه را ببینید.'}</p>
+            : rows.map(rowView)}
+        </article>
+        {received && !busy && !stopped && !count && targets.length > 0 && <p className="sheet-hint">
+          این صفحه هنوز ترجمه نشده است. «ترجمهٔ صفحه» را از نوار پایین بزنید، یا برای ترجمهٔ یک بند روی آن کلیک کنید.</p>}
+        <div className="sheet-folio">{heads.map(text => <span key={text}>{fa(page)}</span>)}</div>
+      </div>
     </div>
-    <div role="status" className="flex items-center gap-2 text-muted text-[13px] min-h-7">
-      <progress className="accent-accent w-[110px] h-1.5" max={targets.length || 1} value={count} />
-      {fa(count)} از {fa(targets.length)} بخش این صفحه ترجمه شده
-      {image && runningId && rows.some(r => r.paragraph_id === runningId) &&
-        <button className="locate-running" onClick={() => jump(runningId)}>نمایش بند در حال ترجمه</button>}
-      {notice?.page === page && <span> · {notice.message}</span>}
+    <div className="dock" role="region" aria-label="نوار صفحه">
+      {selectedRow && toolsFor(selectedRow, true)}
+      <div className="dock-work">
+        {/* One button element for all three, so the keyboard focus stays on it. */}
+        {(stoppable || pageDrafts.length > 0 || translating) && <button type="button" className="primary"
+          title={stoppable ? 'Esc' : pageDrafts.length ? undefined : 'T'}
+          disabled={stoppable ? false : pageDrafts.length ? saving || pageDrafts.some(r => !draft(r).value.trim()) : disabled}
+          onClick={() => { if (stoppable) stop(); else if (pageDrafts.length) savePage(); else translate(); }}>
+          {stoppable ? <><FiSquare size={12} fill="currentColor" aria-hidden="true" />توقف</> :
+            pageDrafts.length ? 'ذخیرهٔ همه' : stopped ? 'ادامهٔ صفحه' : 'ترجمهٔ صفحه'}</button>}
+        <div role="status" className={'dock-text' + (finished ? ' finished' : '')}>
+          {finished ? <span><FiCheck size={16} aria-hidden="true" /> ترجمه کامل شد</span>
+            : runningId && position >= 0 ? <button type="button" className="locate-running" title="نمایش بند در حال ترجمه"
+              onClick={() => jump(runningId)}>{status}</button> : status && <span>{status}</span>}
+          {received && targets.length > 0 && !complete && !pageDrafts.length &&
+            <progress max={targets.length} value={count} aria-label="پیشرفت ترجمهٔ صفحه" />}
+          {notice?.page === page && <small title={notice.message}>{notice.message}</small>}
+        </div>
+      </div>
+      {props.pill}
+      <div className="dock-more">
+        <button type="button" role="switch" aria-checked={preload} aria-label="پیش‌ترجمهٔ صفحهٔ بعد" className="preload"
+          title="وقتی می‌خوانید، صفحهٔ بعد در پس‌زمینه ترجمه می‌شود"
+          onClick={() => setPreload(value => !value)}>
+          <span aria-hidden="true" dir="ltr" className="switch"><i /></span>
+          <span className="preload-text">پیش‌ترجمهٔ صفحهٔ بعد
+            {(prefetching || busy?.background) && <small>صفحهٔ {fa(prefetching || busy.number)} در حال ترجمه</small>}</span>
+        </button>
+        {props.chat}
+      </div>
     </div>
   </div>;
 }

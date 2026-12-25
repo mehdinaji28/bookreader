@@ -13,7 +13,7 @@ function paragraphBounds(boxes) {
 }
 
 // Scroll to a selection only when it is outside the visible part of the PDF.
-export default function PdfGuide({ src, label, rows, reading, running, jump, swapped, fitPage }) {
+export default function PdfGuide({ src, label, rows, reading, running, jump, fitPage }) {
   const frame = useRef(null);
   const sheet = useRef(null);
   const boxes = rows.find(row => row.paragraph_id === reading)?.boxes;
@@ -47,8 +47,7 @@ export default function PdfGuide({ src, label, rows, reading, running, jump, swa
     };
   }, [first, last, fitPage]);
 
-  return <div ref={frame} role="region" aria-label={label} tabIndex={0}
-    className={'pdf-frame' + (swapped ? ' order-last' : '')}>
+  return <div ref={frame} role="region" aria-label={label} tabIndex={0} className="pdf-frame">
     <div ref={sheet} className="pdf-sheet">
       <img src={'data:image/png;base64,' + src} alt={label} draggable={false} />
       {rows.map(({ paragraph_id: id, boxes }, index) => boxes?.length > 0 &&
