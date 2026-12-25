@@ -889,11 +889,85 @@ def test_number_word_in_a_marked_cell(source, answer, saved):
     assert validate_cells(json.dumps({"r0c0": answer}), {"r0c0": source}) == {"r0c0": saved}
 
 
-@pytest.mark.parametrize("source,answer", [("Phase one", "فاز 2"), ("Phase one", "فاز 1 و 1"), ("Two groups of 5", "2 گروه")])
+@pytest.mark.parametrize("source,answer", [("Phase one", "فاز 2"), ("Phase one", "فاز 1 و 1"), ("Two groups of 5", "2 گروه"),
+                                           ("What I need", "1 چیزی که لازم دارم"),
+                                           ("Metres per second", "2 متر بر ثانیه")])
 def test_number_word_does_not_allow_another_number(source, answer):
     from services.table_translation import validate_cells, CellError
     with pytest.raises(CellError):
         validate_cells(json.dumps({"r0c0": answer}), {"r0c0": source})
+
+
+def coloured(page, *boxes):
+    for box in boxes:
+        page.draw_rect(box, color=None, fill=SHADE)
+
+
+def table_of(result):
+    """The table with the most rows and the text of everything outside it."""
+    table = max((row for row in result if row["block_kind"] == "table"), key=lambda row: len(row["cells"]))
+    return table["cells"], [row["source"].strip() for row in result if row is not table]
+
+
+def test_header_boxes_wider_than_the_columns(client, tmp_path):
+    body = [[f"C{c} {r}" for c in range(4)] for r in range(1, 5)]
+
+    def draw(page):
+        coloured(page, (50, 100, 290, 122), (290, 100, 530, 122))
+        page.insert_text((56, 115), "Before", fontsize=10)
+        page.insert_text((296, 115), "After", fontsize=10)
+        tight_table(page, body, 22, top=122, xs=(50, 170, 290, 410, 530))
+
+    cells, others = table_of(page_rows(client, tmp_path, draw))
+    assert cells[-4:] == body
+    assert "Before" in " ".join(others + cells[0]) and "After" in " ".join(others + cells[0])
+
+
+@pytest.mark.parametrize("sales", ["Sales", "Sales of paper and small cards"])
+def test_uncoloured_corner_keeps_row_labels(client, tmp_path, sales):
+    body = [["", "2023", "2024"], [sales, "10", "20"], ["Costs", "30", "40"], ["Total", "50", "60"]]
+    cells, others = table_of(page_rows(client, tmp_path, lambda page: tight_table(
+        page, body, 22, shade={0}, skip={(0, 0)})))
+    assert cells[-3:] == body[1:]
+    assert not {sales, "Costs", "Total"} & set(others)
+
+
+def test_two_tier_coloured_header(client, tmp_path):
+    body = [[str(2020 + r), f"{r}1", f"{r}2"] for r in range(4)]
+
+    def draw(page):
+        coloured(page, (50, 100, 200, 144), (200, 100, 500, 122), (200, 122, 350, 144), (350, 122, 500, 144))
+        for x, y, text in ((56, 126, "Year"), (206, 115, "Sales"), (206, 137, "North"), (356, 137, "South")):
+            page.insert_text((x, y), text, fontsize=10)
+        tight_table(page, body, 22, top=144)
+
+    cells, others = table_of(page_rows(client, tmp_path, draw))
+    assert cells[-4:] == body
+    assert not {"2020", "2021", "2022", "2023"} & set(others)
+
+
+def test_text_beside_a_coloured_table_does_not_break_it(client, tmp_path):
+    def draw(page):
+        tight_table(page, ITEMS, 16, shade={0, 2, 4}, xs=(50, 130, 210, 290))
+        for i in range(8):
+            page.insert_text((320, 104 + 13 * i), "Ordinary words of the other column go on.", fontsize=10)
+
+    assert [row["cells"] for row in page_rows(client, tmp_path, draw) if row["block_kind"] == "table"] == [ITEMS]
+
+
+def test_bullets_in_a_cell_do_not_break_a_table(client, tmp_path):
+    body = [["Name", "Old", "New"], ["Alpha", "one", "two"], ["Beta", "three", "four"], ["Gamma", "five", "six"]]
+
+    def draw(page):
+        tight_table(page, [[row[0], "", row[2]] for row in body], 20, shade={0, 2})
+        for r, row in enumerate(body):
+            if r:
+                page.draw_circle((210, 110 + 20 * r), 1.5, color=None, fill=(0, 0, 0))
+                page.insert_text((206, 114 + 20 * r), "-", fontsize=10)
+            page.insert_text((224 if r else 206, 114 + 20 * r), row[1], fontsize=10)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert [[line[0], line[1].replace("-", "").strip(), line[2]] for line in row["cells"]] == body
 
 
 def test_random_shaded_tables(tmp_path):

@@ -28,6 +28,9 @@ _ORDINALS = ("zeroth first second third fourth fifth sixth seventh eighth ninth 
              "thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth").split()
 _TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
 _ROMAN = "I II III IV V VI VII VIII IX X XI XII".split()
+# "What I need" and "the X axis" hold no number, while "Phase I" does.
+_NUMBERED = ("phase part type stage chapter section volume book war class level grade group category "
+             "appendix table figure act unit step title article tier model version").split()
 _TIMES = {1: ["once", "single"], 2: ["twice", "double", "both", "pair"]}
 
 
@@ -42,9 +45,11 @@ def spelled(number, text):
         words = ([rf"{tens}[-\s]?(?:{_ONES[one]}|{_ORDINALS[one]})"] if one
                  else [rf"{tens}(?![-\s]?(?:{'|'.join(_ONES[1:10] + _ORDINALS[1:10])})\b)", tens[:-1] + "ieth"])
     text = _RUN.sub(" ", text)
+    text = re.sub(r"(?i)(\b(?:per|a|each|every)\s+|/\s*|\d\s*-?\s*)second\b", r"\1", text)  # A unit of time.
     count = len(re.findall(rf"\b(?:{'|'.join(words)})\b", text, re.I))
     if 0 < number <= len(_ROMAN):
-        count += len(re.findall(rf"\b{_ROMAN[number - 1]}\b", text))
+        before = rf"(?i:\b(?:{'|'.join(_NUMBERED)}))\s+" if number in (1, 4, 5, 10) else r"\b"
+        count += len(re.findall(rf"{before}{_ROMAN[number - 1]}\b", text))
     return count
 
 

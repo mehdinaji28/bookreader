@@ -91,12 +91,12 @@ def test_table_layout_survives_reopen(client, tmp_path):
         doc["storage"].save_page(1, [replace(p, cells=(("altered",),))])
 
 
-@pytest.mark.parametrize("version", [3, 4, 5, 6, 7])
+@pytest.mark.parametrize("version", [3, 4, 5, 6, 7, 8])
 def test_pdf_reopens_with_new_structure(client, monkeypatch, version):
     from db import library
     from services import paragraph_index
     from services.translation_repository import TranslationKey, Version
-    assert paragraph_index.PDF_STRUCTURE_VERSION == library.PDF_STRUCTURE_VERSION == 8
+    assert paragraph_index.PDF_STRUCTURE_VERSION == library.PDF_STRUCTURE_VERSION == 9
     with monkeypatch.context() as old:
         for module in (library, paragraph_index):
             old.setattr(module, "PDF_STRUCTURE_VERSION", version)

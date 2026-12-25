@@ -386,6 +386,48 @@ def _has_column_rules(drawings, xs, top, bottom):
     return False
 
 
+def _fits_text(members, lines, xs, rows, size):
+    """Whether the columns of the coloured boxes are the columns of the text.
+
+    A header can be coloured across several columns, or leave its first cell white. Then
+    the text shows it in row after row: values side by side in one column, or a short
+    label beside the row. The other detectors read such a table without its colours.
+    """
+    own = {id(line) for line in members}
+    beside = {False: [], True: []}
+    for line in lines:
+        if id(line) not in own and rows[0][0] <= _middle(line) < rows[-1][1]:
+            beside[line.bbox[0] >= xs[-1] - EDGE].append(line)
+    glued = Counter()
+    labelled = Counter()
+    filled = 0
+    for top, bottom in rows:
+        row = [ln for ln in members if top <= _middle(ln) < bottom]
+        if not row:
+            continue
+        filled += 1
+        crowded = set()
+        for baseline in _baselines(row):
+            runs = [ln for ln in baseline if any(ch.isalnum() for ch in ln.text)]
+            crowded |= {_column(b, xs) for a, b in zip(runs, runs[1:])
+                        if _column(a, xs) == _column(b, xs) and b.bbox[0] - a.bbox[2] >= size}
+        glued.update(crowded - {None})
+        heights = [ln.bbox[3] for ln in row]
+        for side, texts in beside.items():
+            labelled[side] += any(abs(ln.bbox[3] - y) <= .2 * size for ln in texts for y in heights)
+    if any(count >= 2 and 2 * count >= filled - 1 for count in glued.values()):
+        return False
+    # Another column of the page can stand beside the table too. Its lines are closer than
+    # the rows, so they are not level with them. Beside very close rows they are only longer.
+    close = rows[-1][1] - rows[0][0] < 1.5 * size * len(rows)
+    for side, texts in beside.items():
+        short = sum(not close or len(ln.text.split()) <= 4 for ln in texts)
+        level = sum(any(abs(ln.bbox[3] - m.bbox[3]) <= .2 * size for m in members) for ln in texts)
+        if labelled[side] >= max(2, .6 * (filled - 1)) and min(short, level) >= .8 * len(texts):
+            return False
+    return True
+
+
 def _shaded(drawings, page, lines):
     """Tables drawn only with background colour, usually on every other row."""
     pending = _fill_bands(drawings, page)
@@ -472,6 +514,8 @@ def _shaded(drawings, page, lines):
         if sum(sum(map(bool, row)) >= 2 for row in grid) < 2:
             continue
         if _has_column_rules(drawings, xs, bounds[1], bounds[3]):
+            continue
+        if not _fits_text(members, lines, xs, rows, size):
             continue
         spans = _shaded_spans(rows, bands, grid, xs, members, size)
         yield members, bounds, grid, spans, not certain
