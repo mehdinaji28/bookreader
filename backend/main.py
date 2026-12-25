@@ -140,7 +140,7 @@ async def upload_document(file: UploadFile = File(...)):
 
     async with app.state.catalog_lock:
         try:
-            storage = await run_in_threadpool(
+            storage, position = await run_in_threadpool(
                 DocumentStore.register, app.state.db, doc_id, saved, Path(file.filename).name,
                 ext, index.version, index.total_pages)
             index.storage = storage
@@ -152,7 +152,6 @@ async def upload_document(file: UploadFile = File(...)):
             raise
         repository = SQLiteRepository(storage)
         reader = ReadingProgress(index)
-        position = await run_in_threadpool(reader.summary)
         shared = next((doc["translation_manager"].group for doc in documents.values()
                        if doc["storage"] == storage), None)
         manager = TranslationManager(repository, shared)

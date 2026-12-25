@@ -176,13 +176,15 @@ class ParagraphTranslation:
                 entry = await self.manager.recover_abandoned(key, entry)
                 if job.stopped:
                     break
-                if req.action == "restart" and req.expected_revisions.get(p.paragraph_id) != entry.revision:
-                    raise ValueError("ترجمه تغییر کرده است. نتیجهٔ تازه را بررسی و دوباره تأیید کنید.")
                 if req.background and (entry.current or entry.state in {"failed", "stopped"}):
                     continue
-                retry_single = (req.paragraph_id and req.action == "resume"
+                retry_single = (req.paragraph_id is not None and req.action == "resume"
                                 and entry.state in {"failed", "stopped"})
-                if entry.current and req.action != "restart" and not retry_single:
+                # Retrying an interrupted replacement can overwrite a successful edit too.
+                replace = req.action == "restart" or (retry_single and entry.current is not None)
+                if replace and req.expected_revisions.get(p.paragraph_id) != entry.revision:
+                    raise ValueError("ترجمه تغییر کرده است. نتیجهٔ تازه را بررسی و دوباره تأیید کنید.")
+                if entry.current and not replace:
                     job.send("paragraph_done", entry=self.entry(key, entry))
                     continue
                 self.listeners[key].add(job)
@@ -190,8 +192,8 @@ class ParagraphTranslation:
                     job.send("start", entry=self.entry(key, entry))
                     await self.manager.translate(
                         key, lambda: self._generate(p, key, req),
-                        restart=req.action == "restart" or bool(retry_single and entry.current),
-                        expected=entry.revision if req.action == "restart" or retry_single else None,
+                        restart=replace,
+                        expected=entry.revision if replace or retry_single else None,
                     )
                     if job.stopped:
                         break
@@ -215,9 +217,10 @@ class ParagraphTranslation:
             job.send("error", message=message, entry=await self._safe_entry(job.key))
 
     async def _safe_entry(self, key):
+        # A snapshot is optional. Its failure must not suppress the terminal event.
         try:
             return await run_in_threadpool(self.entry, key) if key else None
-        except RuntimeError:
+        except Exception:
             return None
 
     async def stream(self, paragraphs, req):

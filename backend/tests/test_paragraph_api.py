@@ -159,7 +159,9 @@ def test_resume_echo_only(client, tmp_path, mock_ollama, echo, previous):
     assert stream(client, url, paragraph_id=pid, action="restart",
                   expected_revisions=page_revisions(client, url))[-1]["type"] == "error"
     fake(mock_ollama, {"response": echo[:4]}, {"response": echo[4:], "done": True})
-    events = stream(client, url, paragraph_id=pid, action="resume")
+    events = stream(client, url, paragraph_id=pid, action="resume",
+                    expected_revisions=page_revisions(client, url))
+    assert any(e["type"] == "start" for e in events)
     assert events[-1]["type"] == "error"
     assert not any(e["type"] in {"token", "paragraph_done"} for e in events)
     row = rows(client, url)[0]

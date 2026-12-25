@@ -11,12 +11,29 @@ from .engine import StorageError
 from .models import Page, StoredParagraph, Translation
 
 
-def _version(data):
-    if not data:
+def _string_rows(value, *, pairs=False):
+    """Validate JSON arrays before converting them to immutable domain values."""
+    if value is None:
         return None
-    return Version(data["text"], data["kind"], data["model"], data["prompt_version"],
-                   tuple(map(tuple, data["settings"] or ())),
-                   tuple(map(tuple, data["cells"])) if data["cells"] is not None else None)
+    if not isinstance(value, list):
+        raise StorageError()
+    for row in value:
+        if (not isinstance(row, list) or (pairs and len(row) != 2)
+                or not all(isinstance(item, str) for item in row)):
+            raise StorageError()
+    return tuple(map(tuple, value))
+
+
+def _version(data):
+    try:
+        settings = _string_rows(data["settings"], pairs=True)
+        cells = _string_rows(data["cells"])
+        if data["text"] is None:
+            return None
+        return Version(data["text"], data["kind"], data["model"], data["prompt_version"],
+                       settings or (), cells)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise StorageError() from None
 
 
 class SQLiteRepository:
@@ -36,6 +53,15 @@ class SQLiteRepository:
     def _entry(self, key, row):
         if row is None:
             return Entry()
+        attempt = row.attempt
+        if attempt is not None and (
+            not isinstance(attempt, dict)
+            or not isinstance(attempt.get("options", {}), dict)
+            or not isinstance(attempt.get("prompt", ""), str)
+            or (attempt.get("model") is not None and not isinstance(attempt["model"], str))
+        ):
+            raise StorageError()
+        current = _version(vars(row))
         previous = None
         with self._lock:
             ref = self._undo.get(key)
@@ -45,8 +71,7 @@ class SQLiteRepository:
                     previous = _version(json.loads(self._spool.read(ref[2])))
                 except OSError:
                     raise StorageError() from None
-        return Entry(row.revision, row.state, _version(vars(row)) if row.text else None,
-                     previous, row.partial or "", row.attempt)
+        return Entry(row.revision, row.state, current, previous, row.partial or "", attempt)
 
     def read_many(self, keys):
         result = dict.fromkeys(keys, Entry())

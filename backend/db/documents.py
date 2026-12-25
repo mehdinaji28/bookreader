@@ -34,7 +34,9 @@ class DocumentStore:
             elif structure.total_pages != total:
                 raise ValueError("تعداد صفحه‌ها با نسخهٔ ساختار سازگار نیست.")
             session.add(Upload(doc_id=doc_id, extension=ext, book_id=book.id))
-            return cls(db, book.id, structure.id)
+            store = cls(db, book.id, structure.id)
+            # A failed position read must roll back this upload and any book updates.
+            return store, store._position(session, fingerprint, summary=True)
 
     def origin(self, paragraph_id):
         with self.db.session() as session:
@@ -91,24 +93,27 @@ class DocumentStore:
 
     def position(self, fingerprint, *, summary=False):
         with self.db.session() as session:
-            structure = session.get(Structure, self.structure_id)
-            if not structure:
-                raise ValueError("سند حذف شده است.")
-            visited = select(Page.page).filter_by(structure_id=self.structure_id, visited=True)
-            page = structure.last_page
-            if page and not session.scalar(visited.where(Page.page == page)):
-                page = None
-            pid = structure.last_paragraph_id
-            if pid and not session.scalar(select(Piece.paragraph_id).filter_by(
-                    structure_id=self.structure_id, page=page, paragraph_id=pid)):
-                pid = None
-            if summary:
-                count = session.scalar(select(func.count()).select_from(visited.subquery()))
-                total = structure.total_pages
-                return dict(last_page=page, last_paragraph_id=pid,
-                            reading_percent=100 * count / total if total else None)
-            pages = session.scalars(visited.order_by(Page.page)).all()
-            return dict(fingerprint=fingerprint, pages=pages, last_page=page, last_paragraph=pid)
+            return self._position(session, fingerprint, summary=summary)
+
+    def _position(self, session, fingerprint, *, summary):
+        structure = session.get(Structure, self.structure_id)
+        if not structure:
+            raise ValueError("سند حذف شده است.")
+        visited = select(Page.page).filter_by(structure_id=self.structure_id, visited=True)
+        page = structure.last_page
+        if page and not session.scalar(visited.where(Page.page == page)):
+            page = None
+        pid = structure.last_paragraph_id
+        if pid and not session.scalar(select(Piece.paragraph_id).filter_by(
+                structure_id=self.structure_id, page=page, paragraph_id=pid)):
+            pid = None
+        if summary:
+            count = session.scalar(select(func.count()).select_from(visited.subquery()))
+            total = structure.total_pages
+            return dict(last_page=page, last_paragraph_id=pid,
+                        reading_percent=100 * count / total if total else None)
+        pages = session.scalars(visited.order_by(Page.page)).all()
+        return dict(fingerprint=fingerprint, pages=pages, last_page=page, last_paragraph=pid)
 
     def visit(self, page, pid):
         with self.db.session(write=True) as session:

@@ -138,14 +138,16 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
     if (text && selection.rangeCount) onSelect(text);
   }
 
-  function translateParagraph(id, action) {
-    setActive(id);
-    translate(id, action);
+  function resume(row) {
+    setActive(row.paragraph_id);
+    translate(row.paragraph_id, 'resume', { [row.paragraph_id]: row.revision });
   }
 
   function activate(row) {
     setActive(row.paragraph_id);
-    if (translatable(row) && !row.text && !busy && row.state === 'pending') translate(row.paragraph_id);
+    if (translatable(row) && !row.text && !busy && ['pending', 'queued', 'translating'].includes(row.state)) {
+      translate(row.paragraph_id);
+    }
   }
 
   function restart(row) {
@@ -208,7 +210,7 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
             </> : <>
               {interrupted && <><span className={row.state === 'failed' ? 'text-danger' : ''}>
                 {row.state === 'failed' ? 'ترجمه کامل نشد' : 'متوقف شد'}</span>
-                <button disabled={!!busy} onClick={() => translateParagraph(id, 'resume')}>{row.partial ? 'ادامه' : 'تلاش دوباره'}</button>
+                <button disabled={!!busy} onClick={() => resume(row)}>{row.partial ? 'ادامه' : 'تلاش دوباره'}</button>
               </>}
               {!row.text && !interrupted && <button disabled={!!busy} onClick={() => activate(row)}>
                 {busy?.number === page && !busy.id ? 'در صف ترجمه' : table ? 'ترجمهٔ جدول' : row.block_kind === 'heading' ? 'ترجمهٔ تیتر' : 'ترجمهٔ این پاراگراف'}

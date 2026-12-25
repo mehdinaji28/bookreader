@@ -3,12 +3,14 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from db.engine import StorageError
+from models.schemas import ParagraphRequest
 from pdf_fixtures import make_pdf
 from services.translation_repository import TranslationKey, Version
-from test_paragraph_api import fake, rows, setup_book, stream
+from test_document_storage import query
+from test_paragraph_api import fake, page_revisions, rows, setup_book, stream
 from test_paragraphs import upload
 
 
@@ -45,21 +47,26 @@ def test_stale_restart_preserves_other_tab_edit(client, tmp_path, mock_ollama):
     assert events[-1]["type"] == "done" and rows(client, first)[0]["text"] == "new"
 
 
-def test_restart_rechecks_revision_after_start_event(client, tmp_path, monkeypatch, mock_ollama):
+@pytest.mark.parametrize("action", ["restart", "resume"])
+def test_replacement_rechecks_revision_after_start_event(client, tmp_path, monkeypatch, mock_ollama, action):
     first, doc, second, other = open_twice(client, tmp_path)
     key = TranslationKey.for_paragraph(doc["paragraph_index"].page(1)[0], "fa")
-    doc["translations"].save(key, Version("previous"), expected=0)
+    repo = doc["translations"]
+    entry = repo.save(key, Version("previous"), expected=0)
+    if action == "resume":
+        entry = repo.transition(key, "queued", expected=entry.revision)
+        entry = repo.transition(key, "stopped", expected=entry.revision)
     manager = other["translation_manager"]
     translate = manager.translate
 
     async def concurrent_edit(*args, **kwargs):
-        await asyncio.to_thread(doc["translations"].save, key, Version("manual", "edited"), expected=1)
+        await asyncio.to_thread(repo.save, key, Version("manual", "edited"), expected=entry.revision)
         return await translate(*args, **kwargs)
 
     monkeypatch.setattr(manager, "translate", concurrent_edit)
     calls = fake(mock_ollama, {"response": "wrong", "done": True})
-    result = stream(client, second, paragraph_id=key.paragraph_id, action="restart",
-                    expected_revisions={key.paragraph_id: 1})
+    result = stream(client, second, paragraph_id=key.paragraph_id, action=action,
+                    expected_revisions={key.paragraph_id: entry.revision})
     assert result[-1]["type"] == "error" and not calls
     assert rows(client, first)[0]["text"] == "manual"
 
@@ -172,7 +179,8 @@ def test_retry_orphan_with_saved_result_and_draft(client, tmp_path, monkeypatch)
         usage.finish({"done_reason": "stop"})
 
     monkeypatch.setattr(ollama, "stream_translate", generate)
-    events = stream(client, second, paragraph_id=p.paragraph_id, action="resume")
+    events = stream(client, second, paragraph_id=p.paragraph_id, action="resume",
+                    expected_revisions=page_revisions(client, second))
     assert events[-1]["type"] == "done" and prefixes == ["part "]
     assert rows(client, url)[0]["text"] == "part two"
 
@@ -192,3 +200,127 @@ def test_two_readers_share_position_and_unique_page_progress(client, tmp_path):
         assert info["reading_percent"] == doc["reader"].percent == 100
         assert doc["reader"].pages == {1, 2}
         assert doc["reader"].snapshot()["pages"] == [1, 2]
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_stale_resume_preserves_manual_edit(client, tmp_path, mock_ollama, monkeypatch, stopped):
+    from services import ollama_service as ollama
+
+    url, _, second, _ = open_twice(client, tmp_path)
+    stale = rows(client, second)[0]
+    pid = stale["paragraph_id"]
+    fake(mock_ollama, {"response": "original", "done": True})
+    stream(client, url, paragraph_id=pid)
+    edit = client.post(f"{url}/paragraphs/{pid}/versions", json={
+        "action": "edit", "text": "manual", "revision": rows(client, url)[0]["revision"]})
+    assert edit.status_code == 200
+
+    async def interrupted(*args, usage, **kwargs):
+        usage.model = "qwen3:4b-instruct"
+        yield "draft "
+        if stopped:
+            raise asyncio.CancelledError
+        usage.finish({"done_reason": "length"})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ollama, "stream_translate", interrupted)
+        events = stream(client, url, paragraph_id=pid, action="restart",
+                        expected_revisions=page_revisions(client, url))
+        assert events[-1]["type"] == ("stopped" if stopped else "error")
+    saved = rows(client, url)[0]
+    assert (saved["text"], saved["partial"]) == ("manual", "draft ")
+    calls = fake(mock_ollama, {"response": "end", "done": True})
+    for body in ({}, {"expected_revisions": {pid: stale["revision"]}}):
+        result = stream(client, second, paragraph_id=pid, action="resume", **body)
+        assert result[-1]["type"] == "error" and result[-1]["entry"]["text"] == "manual"
+        assert not calls and rows(client, url)[0] == saved
+    result = stream(client, second, paragraph_id=pid, action="resume",
+                    expected_revisions=page_revisions(client, second))
+    assert result[-1]["type"] == "done"
+    assert rows(client, url)[0]["text"] == "draft end"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_upload_position_failure_rolls_back_registration(client, tmp_path, tmp_upload_dir, existing):
+    import main
+    from conftest import TEST_DOCS
+
+    _, doc = setup_book(client, tmp_path)
+    p = doc["paragraph_index"].page(1)[0]
+    doc["translations"].save(TranslationKey.for_paragraph(p, "fa"), Version("mine", "edited"), expected=0)
+    doc["reader"].visit(1, p.paragraph_id)
+    path = Path(doc["path"]) if existing else TEST_DOCS / "sample.pdf"
+
+    def snapshot():
+        return (set(tmp_upload_dir.iterdir()), set(main.documents),
+                query("select * from books order by id"), query("select * from structures order by id"),
+                query("select * from uploads order by doc_id"))
+
+    def fail_position(conn, cursor, statement, params, ctx, many):
+        if "pages.visited" in statement and "count(" in statement:
+            raise StorageError()
+
+    before = snapshot()
+    engine = doc["storage"].db.engine
+    event.listen(engine, "before_cursor_execute", fail_position)
+    try:
+        response = client.post("/api/upload", files={"file": ("renamed.pdf", path.read_bytes())})
+        assert response.status_code == 503 and "renamed.pdf" not in response.text
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_position)
+    assert snapshot() == before
+    reopened, _ = upload(client, path, "renamed.pdf")
+    if not existing:
+        reopened, _ = upload(client, Path(doc["path"]))
+    assert client.get(f"/api/document/{reopened}/info").json()["last_paragraph_id"] == p.paragraph_id
+    assert rows(client, f"/api/document/{reopened}")[0]["text"] == "mine"
+
+
+@pytest.mark.parametrize("column, value", [("settings", "1"), ("settings", '["ab"]'),
+                                          ("settings", '[["name"]]'), ("cells", '[1]'),
+                                          ("attempt", "[]"), ("attempt", '{"options":1}')])
+def test_invalid_settings_shape_terminates_stream(client, tmp_path, mock_ollama, column, value):
+    url, doc = setup_book(client, tmp_path)
+    p = doc["paragraph_index"].page(1)[0]
+    key = TranslationKey.for_paragraph(p, "fa")
+    doc["translations"].save(key, Version("SECRET_RESULT"), expected=0)
+    with doc["storage"].db.session(write=True) as session:
+        session.execute(text(f"update translations set {column}=:value"), {"value": value})
+    calls = fake(mock_ollama, {"response": "unexpected", "done": True})
+    service = doc["paragraphs"]
+
+    async def watch():
+        req = ParagraphRequest(paragraph_id=p.paragraph_id, action="restart",
+                               expected_revisions={p.paragraph_id: 1})
+        return [event async for event in service.stream([p], req)]
+
+    events = asyncio.run(asyncio.wait_for(watch(), timeout=2))
+    assert [item["type"] for item in events] == ["job", "error"]
+    assert events[-1]["message"] == str(StorageError()) and events[-1]["entry"] is None
+    assert not calls and not service.jobs and not service.listeners
+    response = client.get(url + "/page/1/paragraphs")
+    assert response.status_code == 503 and "SECRET" not in response.text
+    assert query("select text, revision from translations") == [("SECRET_RESULT", 1)]
+
+
+def test_stream_reports_original_error_if_error_snapshot_fails(client, tmp_path, monkeypatch):
+    _, doc = setup_book(client, tmp_path)
+    service = doc["paragraphs"]
+    p = doc["paragraph_index"].page(1)[0]
+
+    def fail_read(key):
+        raise StorageError()
+
+    def fail_snapshot(key):
+        raise TypeError("SECRET_DETAIL")
+
+    monkeypatch.setattr(service.repo, "read", fail_read)
+    monkeypatch.setattr(service, "entry", fail_snapshot)
+
+    async def watch():
+        return [event async for event in service.stream([p], ParagraphRequest(page=1))]
+
+    events = asyncio.run(asyncio.wait_for(watch(), timeout=2))
+    assert [item["type"] for item in events] == ["job", "error"]
+    assert events[-1]["message"] == str(StorageError()) and events[-1]["entry"] is None
+    assert not service.jobs and not service.listeners

@@ -1,4 +1,6 @@
 """Optional local smoke test. Serve the built app on a fresh port with synthetic storage."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from websockets.exceptions import ConnectionClosed
 import json
@@ -196,6 +198,69 @@ def exercise(ws, url, path):
     assert not js("document.body.innerText.includes('Synthetic translation.')")
     assert len(calls) == 2
     print("cancel, 404, 409, delete and fresh upload OK")
+
+    # The browser still sees a pending paragraph when another reader's
+    # replacement fails. An ordinary click must refresh, not overwrite it.
+    doc = next(iter(main.documents.values()))
+    first = doc["paragraph_index"].page(1)[0]
+    key = TranslationKey.for_paragraph(first, "fa")
+    other = SQLiteRepository(doc["storage"])
+    try:
+        other.save(key, Version("Keep this edit.", "edited"), expected=0)
+        other.transition(key, "queued", expected=1)
+        other.transition(key, "translating", expected=2)
+        other.transition(key, "failed", expected=3)
+    finally:
+        other.close()
+    js("document.querySelector('[data-pid]').click()")
+    check("document.body.innerText.includes('Keep this edit.')")
+    check("document.body.innerText.includes('ترجمه تغییر کرده')")
+    assert len(calls) == 2
+    js("Array.from(document.querySelectorAll('.pair.active button')).find(b => b.innerText === 'تلاش دوباره').click()")
+    check("document.querySelector('.pair.active p')?.innerText.includes('Synthetic translation.')")
+    assert len(calls) == 3
+    print("stale resume blocked, explicit retry OK", flush=True)
+
+    # A separate reader starts work before the browser opens the same PDF.
+    path = make_pdf(path.parent, [[(30, 90, "Shared one."), (30, 310, "Shared two.")]], "shared.pdf")
+    with httpx.Client(base_url=url, trust_env=False, timeout=30) as client, ThreadPoolExecutor(1) as pool:
+        owner = client.post("/api/upload", files={"file": ("copy.pdf", path.read_bytes())}).json()["document_id"]
+        service = main.documents[owner]["paragraphs"]
+        for finish_first, paragraph in zip((False, True), service.index.page(1), strict=True):
+            before = len(calls)
+            key = TranslationKey.for_paragraph(paragraph, "fa")
+            entered, release = threading.Event(), threading.Event()
+
+            async def delayed(*args, **kwargs):
+                entered.set()
+                assert await asyncio.to_thread(release.wait, 20)
+                async for token in generate(*args, **kwargs):
+                    yield token
+
+            main.ollama_service.stream_translate = delayed
+            try:
+                future = pool.submit(client.post, f"/api/document/{owner}/translate/stream",
+                                     json={"paragraph_id": paragraph.paragraph_id})
+                assert entered.wait(5)
+                upload()
+                row = f"document.querySelector('[data-pid=\"{paragraph.paragraph_id}\"]')"
+                button = f"Array.from({row}?.querySelectorAll('button') || []).find(b => b.innerText === 'ترجمهٔ این پاراگراف')"
+                check(f"!!({button})")
+                assert service.repo.read(key).state == "translating"
+                if finish_first:
+                    release.set()
+                    future.result(timeout=5).raise_for_status()
+                js(f"({button}).click()")
+                if not finish_first:
+                    wait(lambda: len(service.listeners.get(key, ())) == 2)
+                    release.set()
+                    future.result(timeout=5).raise_for_status()
+                check(f"{row}?.querySelector('p')?.innerText.includes('Synthetic translation.')")
+                assert len(calls) == before + 1
+            finally:
+                release.set()
+                main.ollama_service.stream_translate = generate
+    print("join active translation and read already finished result OK")
 
 
 def run(folder):
