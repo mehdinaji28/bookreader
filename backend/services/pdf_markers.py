@@ -4,20 +4,18 @@ from dataclasses import replace
 import fitz
 
 from .markers import LABEL, next_marker, superscript
-from .pdf_structure import PDFBlock
+from .pdf_structure import CLEARLY_RAISED, RAISED, PDFBlock, baseline, visible
 
 SMALLER = .9  # A label is clearly smaller than the text it refers from.
 
 
-def _raised(label, host):
-    lift = (host.bbox[3] - label.bbox[3]) / host.font_size
-    return .15 <= lift <= 1.1 and label.bbox[3] > host.bbox[1]
+def _place(label, host, lift):
+    """How a label sits next to a line: (rank, distance), smaller is better.
 
-
-def _place(label, host):
-    """How a label sits next to a line: (rank, distance), smaller is better."""
+    `lift` is the height of its baseline above the baseline of the line.
+    """
     size = host.font_size
-    if size <= 0 or not _raised(label, host):
+    if size <= 0 or not RAISED * size <= lift <= 1.1 * size or label.bbox[3] <= host.bbox[1]:
         return None
     small = label.font_size <= SMALLER * size
     after = label.bbox[0] - host.bbox[2]
@@ -27,7 +25,7 @@ def _place(label, host):
     if small and after < 0 and before < 0:
         return 1, 0
     # The note itself can open with a label as large as its small text.
-    clearly_raised = host.bbox[3] - label.bbox[3] >= .3 * size and label.font_size <= 1.05 * size
+    clearly_raised = lift >= CLEARLY_RAISED * size and label.font_size <= 1.05 * size
     if (small or clearly_raised) and -.1 * size <= before <= .8 * size:
         return 2, abs(before)
     return None
@@ -39,9 +37,7 @@ def _position(label, host, rows):
     The index counts visible characters. The label follows the character before it, or
     opens the next word when it is clearly closer to that word, as in the ¹⁴C.
     """
-    chars = rows.get(host.bbox)
-    if not chars:
-        return None
+    chars = [c for span in rows[host.bbox] for c in visible(span)]
     slack = .3 * host.font_size
     left = [c for c in chars if (c["bbox"][0] + c["bbox"][2]) / 2 < label.bbox[0]]
     right = [c for c in chars if (c["bbox"][0] + c["bbox"][2]) / 2 >= label.bbox[0]]
@@ -73,12 +69,15 @@ def _insert(text, places, size):
 
 
 def _raw_rows(source):
-    """Visible characters of every line, keyed by the line's position."""
+    """Runs of every line with their characters, keyed by the line's position."""
     flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
-    return {tuple(line["bbox"]): [c for span in line["spans"] for c in span["chars"]
-                                  if not c["c"].isspace()]
+    return {tuple(line["bbox"]): [span for span in line["spans"] if visible(span)]
             for block in source.get_text("rawdict", flags=flags)["blocks"]
             for line in block.get("lines", [])}
+
+
+def _baseline(line, rows):
+    return baseline(max(rows[line.bbox], key=lambda span: len(visible(span))))
 
 
 def attach_markers(source, page):
@@ -89,11 +88,13 @@ def attach_markers(source, page):
     changed = {id(line): line for line in lines}  # original identity -> current line, or None
     original = {id(line): line for line in lines}
     inside, head, tail = {}, {}, {}  # labels by the identity of their line
-    rows = None
+    rows = _raw_rows(source)
+    heights = {id(line): _baseline(line, rows) for line in lines}
     # Left to right, so that a second label can follow the first one.
     for label in sorted(labels, key=lambda line: line.bbox[0]):
         places = [(place, key) for key, host in changed.items()
-                  if host is not None and key != id(label) and (place := _place(label, host))]
+                  if host is not None and key != id(label)
+                  and (place := _place(label, host, heights[key] - heights[id(label)]))]
         if not places:
             continue
         (side, _), key = min(places)
@@ -105,8 +106,6 @@ def attach_markers(source, page):
             gap = label.bbox[0] - x1
             tail[key] = tail.get(key, "") + next_marker(host.text.rstrip(), gap, host.font_size) + mark
         elif side == 1:
-            if rows is None:
-                rows = _raw_rows(source)
             position = _position(label, original[key], rows)
             if position is None:
                 continue

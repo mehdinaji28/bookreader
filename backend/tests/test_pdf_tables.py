@@ -3,7 +3,7 @@ import json
 import fitz
 import pytest
 
-from pdf_fixtures import SHADE, draw_pdf, make_pdf, shaded_table, tight_table
+from pdf_fixtures import SHADE, draw_pdf, make_pdf, random_table, shaded_table, tight_table
 from services.paragraph_prompt import select_context
 from services.progress import translation_progress
 from test_paragraphs import upload
@@ -645,3 +645,153 @@ def test_highlight_inside_the_last_white_cell_stays_in_the_table(client, tmp_pat
 
     row, = page_rows(client, tmp_path, draw)
     assert row["cells"] == [*ITEMS[:2], ["Label", "\n".join(lines), "Value"]]
+
+
+LONG = [[f"Item {r}{c}" for c in range(3)] for r in range(8)]
+
+
+@pytest.mark.parametrize("count", [3, 5])
+def test_three_line_cells_stay_one_row(client, tmp_path, count):
+    body = [[["Name"], ["Old"], ["New"]],
+            [[f"Cell {c}{i}" for i in range(count)] for c in range(3)],
+            [["Last"], ["five"], ["six"]]]
+    row, = page_rows(client, tmp_path, lambda page: shaded_table(page, rows=body))
+    assert row["cells"] == [["\n".join(cell) for cell in line] for line in body]
+
+
+@pytest.mark.parametrize("step", [16, 20])
+@pytest.mark.parametrize("group", [2, 4])
+def test_one_box_behind_two_rows(client, tmp_path, step, group):
+    def draw(page):
+        for first in range(0, 8, 2 * group):
+            for left, right in ((50, 200), (200, 350), (350, 500)):
+                page.draw_rect((left, 100 + step * first, right, 100 + step * (first + group)),
+                               color=None, fill=SHADE)
+        tight_table(page, LONG, step)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == LONG and row["spans"] == {}
+
+
+def test_single_rule_does_not_join_rows(client, tmp_path):
+    row, = page_rows(client, tmp_path, lambda page: tight_table(page, LONG, shade={0, 7}, rules=(4,)))
+    assert row["cells"] == LONG
+
+
+@pytest.mark.parametrize("ruled", [True, False])
+def test_header_only_wrapped_rows_follow_rules(client, tmp_path, ruled):
+    def draw(page):
+        tight_table(page, [["Name", "Old", "New"]], 20, shade={0})
+        for r in range(3):
+            for x, name in ((56, "Label"), (206, "Left"), (356, "Right")):
+                for i, word in enumerate(("first", "second")):
+                    page.insert_text((x, 132 + 30 * r + 12 * i), f"{name} {r} {word}", fontsize=10)
+            if ruled:
+                page.draw_line((50, 150 + 30 * r), (500, 150 + 30 * r))
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == [["Name", "Old", "New"]] + [
+        [f"{name} {r} first\n{name} {r} second" for name in ("Label", "Left", "Right")] for r in range(3)]
+
+
+def test_header_only_single_wrapped_row(client, tmp_path):
+    def draw(page):
+        tight_table(page, [["Name", "Old", "New"]], 24, shade={0})
+        for i, words in enumerate((("Small tools", "Many people", "Some groups"), ("that are", "still use", "have made"),
+                                   ("easy to use", "paper cards", "their own"))):
+            for x, text in zip((56, 206, 356), words):
+                page.insert_text((x, 139 + 12 * i), text, fontsize=10)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"][1:] == [["Small tools\nthat are\neasy to use", "Many people\nstill use\npaper cards",
+                                 "Some groups\nhave made\ntheir own"]]
+    assert row["estimated_grid"] is True
+
+
+def test_tall_header_above_tight_white_rows(client, tmp_path):
+    def draw(page):
+        tight_table(page, LONG[:1], 28, shade={0})
+        tight_table(page, LONG[1:7], 16, top=128)
+        tight_table(page, LONG[7:], 28, shade={0}, top=224)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == LONG
+
+
+def test_row_with_empty_first_cell(client, tmp_path):
+    body = [["Team", "Role", "Colour"], ["Ann", "Lead", "Red"], ["", "Dev", "Blue"], ["", "Ops", "Green"],
+            ["Total", "three", "all"]]
+    row, = page_rows(client, tmp_path, lambda page: tight_table(page, body, 20, shade={0, 4}))
+    assert row["cells"] == body
+
+
+@pytest.mark.parametrize("step", [16, 24])
+def test_section_title_row_keeps_one_table(client, tmp_path, step):
+    title = "All of the people who joined the group later"
+    body = [*LONG[:3], [title, "", ""], *LONG[4:7]]
+    row, = page_rows(client, tmp_path, lambda page: tight_table(page, body, step, shade={0, 2, 4, 6}))
+    assert row["cells"] == body
+    assert row["spans"] == {"r3c0": [1, 3], "r3c1": [0, 0], "r3c2": [0, 0]}
+
+
+@pytest.mark.parametrize("gap", [0, 2, 4])
+def test_marker_beside_the_next_ruled_cell(client, tmp_path, gap):
+    def draw(page):
+        for y in (100, 120, 140):
+            page.draw_line((50, y), (170, y))
+        for x in (50, 110, 170):
+            page.draw_line((x, 100), (x, 140))
+        width = fitz.get_text_length("Header", fontsize=11)
+        x = 109 - gap - width
+        page.insert_text((x, 114), "Header", fontsize=11)
+        page.insert_text((x + width, 109), "a", fontsize=6)
+        for at, text in (((112, 114), "Total"), ((60, 134), "One"), ((113, 134), "Two")):
+            page.insert_text(at, text, fontsize=11)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == [["Headerᵃ", "Total"], ["One", "Two"]] and row["estimated_grid"] is False
+
+
+@pytest.mark.parametrize("source,answer,saved", [
+    ("Revenue²", "درآمد 2", "درآمد²"), ("Sales²", "فروش (2)", "فروش²"), ("Revenue²", "درآمد ۲", "درآمد²"),
+    ("Skillᵃ", "مهارت (a)", "مهارتᵃ")])
+def test_cell_marker_written_as_a_digit(source, answer, saved):
+    from services.table_translation import validate_cells
+    assert validate_cells(json.dumps({"r0c0": answer}), {"r0c0": source}) == {"r0c0": saved}
+
+
+def test_real_number_in_a_marked_cell_is_still_checked():
+    from services.table_translation import validate_cells, CellError
+    with pytest.raises(CellError):
+        validate_cells(json.dumps({"r0c0": "درآمد 3"}), {"r0c0": "Revenue²"})
+    assert validate_cells(json.dumps({"r0c0": "مرحلهٔ 2"}), {"r0c0": "Phase 2²"}) == {"r0c0": "مرحلهٔ 2²"}
+
+
+def test_white_header_above_the_only_band(client, tmp_path):
+    row, = page_rows(client, tmp_path, lambda page: tight_table(page, LONG[:3], 20, shade={1}))
+    assert row["cells"] == LONG[:3]
+
+
+def test_label_only_row_below_a_tall_header(client, tmp_path):
+    body = [["Name", "Value"], ["One", "first"], ["Two", ""], ["Three", "third"], ["Four", "fourth"]]
+
+    def draw(page):
+        tight_table(page, body[:1], 30, shade={0}, xs=(50, 280, 500))
+        tight_table(page, body[1:], 18, top=130, xs=(50, 280, 500))
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == body
+
+
+def test_random_shaded_tables(tmp_path):
+    """Many combinations of colours, spacing and wrapped cells, each with a known answer."""
+    from services import pdf_structure, pdf_tables
+    wrong = []
+    for seed in range(120):
+        draw, expected = random_table(seed)
+        with fitz.open(draw_pdf(tmp_path, draw)) as pdf:
+            page = pdf_structure.extract(pdf[0])
+            pdf_tables.group_tables(pdf[0], page)
+        if [block.cells for block in page.blocks] != [expected]:
+            wrong.append(seed)
+    assert wrong == []

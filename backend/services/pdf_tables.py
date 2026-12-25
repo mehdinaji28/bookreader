@@ -1,8 +1,11 @@
 """Group local PDF geometry before paragraph cleanup, without model calls."""
 from bisect import bisect_right
 from collections import Counter
+from dataclasses import dataclass
 from itertools import groupby
 import logging
+import re
+from statistics import mean, median_low
 
 import fitz
 
@@ -100,6 +103,16 @@ def _column(line, xs):
     return None
 
 
+def _columns(lines, xs):
+    return {c for line in lines if (c := _column(line, xs)) is not None}
+
+
+def _is_title(line, xs, size):
+    """A line that starts inside the first column and runs over the next ones."""
+    return (_column(line, xs) is None and INSET <= line.bbox[0] - xs[0] < xs[1] - xs[0]
+            and line.bbox[2] <= xs[-1] + EDGE and line.font_size >= .85 * size)
+
+
 def _stretches(lines, limit):
     """Split lines wherever a blank strip across the whole width is taller than the limit."""
     group, bottom = [], None
@@ -117,6 +130,9 @@ def _white_row(between, top, bottom, xs, size):
     """Whether the space between two bands is one white row of the same table."""
     if not between:
         return False
+    if len(between) == 1 and _is_title(between[0], xs, size):
+        line, = between  # A title inside the table is as close to its rows as they are.
+        return line.bbox[1] - top <= 1.2 * size and bottom - line.bbox[3] <= 1.2 * size
     # A caption between two tables starts at the edge, crosses columns or is smaller.
     if any(_column(line, xs) is None or line.bbox[0] - xs[0] < INSET
            or line.font_size < .7 * size for line in between):
@@ -166,67 +182,121 @@ def _steps(lines, xs, size):
         yield from (b - a for a, b in zip(ys, ys[1:]) if b - a > .9 * size)
 
 
-def _one_line_height(bands, lines, xs):
-    """The height that a coloured row has, or would have, with a single line of text."""
-    heights = []
-    for band in bands:
-        own = [ln for ln in lines if band[0].y0 <= _middle(ln) < band[0].y1 and _column(ln, xs) is not None]
-        if own:
-            ys = [ln.bbox[3] for ln in own]
-            heights.append(band[0].y1 - band[0].y0 - (max(ys) - min(ys)))
-    return min(heights, default=0)
+@dataclass
+class _Spacing:
+    """What the whole table tells about the distance between its lines."""
+    xs: list
+    size: float
+    rules: list  # heights of the lines drawn across the table
+    wrap: float  # between two lines of one cell
+    height: float  # of a row with a single line of text
+    trusted: bool  # a coloured header alone can be taller than the rows below it
 
 
-def _split_white(part, xs, size, rules, wrap, height):
-    """Split the lines of a white area into table rows.
+def _spare(lines, top, bottom):
+    """The height of an area without the distance between its first and last line.
 
-    Evidence, strongest first: a rule across the table, a blank strip larger than the
-    line spacing inside cells, and lines that are as far apart as whole coloured rows.
-    A new row must fill the first column and one more, so a wrapped cell stays together.
+    Rows of equal height and wrapped cells both leave exactly one single-line row.
     """
-    lines = sorted(part, key=lambda ln: ln.bbox[3])
-    ruled = {}
+    ys = [line.bbox[3] for line in lines]
+    return bottom - top - (max(ys) - min(ys))
+
+
+def _rows_in(lines, spacing, top=None, bottom=None):
+    """Split the lines of any area of a table into rows, as (lines, certain) pairs.
+
+    Used for coloured boxes, the white space between them and the text around them.
+    A line drawn across the table always separates rows, and spacing decides the rest.
+    """
+    pieces = {}
     for line in lines:
-        ruled.setdefault(bisect_right(rules, _middle(line)), []).append(line)
-    if len(ruled) > 1:
-        return [ruled[key] for key in sorted(ruled)]
-
-    def starts_row(group):
-        columns = {_column(ln, xs) for ln in group}
-        return len(columns) >= 2 and _column(min(lines, key=lambda ln: ln.bbox[0]), xs) in columns
-
-    baselines = list(_baselines(lines))
-    groups = [list(baselines[0])]
-    for before, row in zip(baselines, baselines[1:]):
-        if row[0].bbox[3] - before[0].bbox[3] >= wrap + .25 * size:
-            groups.append([])
-        groups[-1].extend(row)
-    rows = [groups[0]]
-    for group in groups[1:]:
-        if starts_row(group) and starts_row(rows[-1]):
-            rows.append(group)
-        else:
-            rows[-1].extend(group)
+        pieces.setdefault(bisect_right(spacing.rules, _middle(line)), []).append(line)
     result = []
-    for row in rows:
-        inner = list(_baselines(row))
-        steps = [b[0].bbox[3] - a[0].bbox[3] for a, b in zip(inner, inner[1:])]
-        full = len(inner) >= 3 and all(_filled(line, xs) == len(xs) - 1 for line in inner)
-        if steps and (full or (all(abs(step - height) <= .15 * size for step in steps)
-                               and all(map(starts_row, inner)))):
-            result.extend(inner)
-        else:
-            result.append(row)
+    near = 1.5 * spacing.size
+    for key, piece in sorted(pieces.items()):
+        # A rule bounds the piece when it is inside the area or, without an edge, close.
+        first, last = top, bottom
+        if key and spacing.rules[key - 1] >= (min(ln.bbox[1] for ln in piece) - near if top is None else top):
+            first = spacing.rules[key - 1]
+        if key < len(spacing.rules) and spacing.rules[key] <= (
+                max(ln.bbox[3] for ln in piece) + near if bottom is None else bottom):
+            last = spacing.rules[key]
+        result.extend(_spaced_rows(piece, spacing, first, last))
     return result
 
 
-def _filled(lines, xs):
-    return len({_column(line, xs) for line in lines})
+def _spaced_rows(lines, spacing, top, bottom):
+    xs, size, wrap, height = spacing.xs, spacing.size, spacing.wrap, spacing.height
+    trusted = spacing.trusted
+    if None not in (top, bottom) and (spare := _spare(lines, top, bottom)) >= size:
+        height, trusted = min(height, spare), True
+    slack = .15 * size
+    # Rows start further apart than the lines of a cell, or as far as whole rows do.
+    limit = (wrap + height) / 2 if height > wrap + slack else height - slack
+    if not trusted:
+        limit = min(limit, wrap + .25 * size)
+    baselines = list(_baselines(lines))
+    rows = [list(baselines[0])]
+    for before, line in zip(baselines, baselines[1:]):
+        step = line[0].bbox[3] - before[0].bbox[3]
+        if step >= limit:
+            rows.append([])
+        rows[-1].extend(line)
+    steps = [min(ln.bbox[3] for ln in row) - max(ln.bbox[3] for ln in before)
+             for before, row in zip(rows, rows[1:])]
+    usual = [height, *(step for step, row in zip(steps, rows[1:]) if {0} < _columns(row, xs))]
+    result = [rows[0]]
+    for before, row, step in zip(rows, rows[1:], steps):
+        columns = _columns(row, xs)
+        titled = any(len(part) == 1 and _is_title(part[0], xs, size) for part in (before, row))
+        # A blank line inside a cell leaves the first column empty at an unusual distance.
+        if titled or {0} < columns or (
+                (columns == {0} or len(columns) >= 2) and any(abs(step - u) <= slack for u in usual)):
+            result.append(row)
+        else:
+            result[-1].extend(row)
+    if len(result) > 1 or len(baselines) == 1:
+        return [(row, True) for row in result]
+    if _even_rows(baselines, spacing, height, trusted):
+        rows = []
+        for line in baselines:
+            if rows and len(columns := _columns(line, xs)) < 2 and columns != {0}:
+                rows[-1].extend(line)
+            else:
+                rows.append(list(line))
+        return [(row, False) for row in rows]
+    return [(lines, True)]
+
+
+def _even_rows(baselines, spacing, height, trusted):
+    """Whether evenly spaced lines without other evidence are rows, not one wrapped row."""
+    steps = [b[0].bbox[3] - a[0].bbox[3] for a, b in zip(baselines, baselines[1:])]
+    if max(steps) - min(steps) > .25 * spacing.size:
+        return False
+    count, step = len(baselines), mean(steps)
+    filled = [_columns(line, spacing.xs) for line in baselines]
+    later = [line.text.lstrip()[:1] for row in baselines[1:] for line in row]
+    if 2 * sum(ch.islower() for ch in later) > len(later):
+        return False  # Most lines continue a sentence.
+    if trusted:
+        return (count >= 3 and all(len(c) == len(spacing.xs) - 1 for c in filled)
+                and step >= 1.45 * spacing.size and height < 1.6 * step)
+    if sum(len(c) >= 2 for c in filled) < .6 * count:
+        return False
+    numeric = any(all(c in found for found in filled) and not any(
+        ch.isalpha() for row in baselines for line in row if _column(line, spacing.xs) == c
+        for ch in line.text) for c in range(1, len(spacing.xs) - 1))
+    return count >= 4 or numeric or height < 1.6 * step
 
 
 def _shaded_spans(rows, bands, grid, xs, lines, size):
     spans = {}
     for r, band in enumerate(bands):
+        own = [ln for ln in lines if rows[r][0] <= _middle(ln) < rows[r][1]]
+        if len(own) == 1 and _is_title(own[0], xs, size):
+            spans[f"r{r}c0"] = (1, len(xs) - 1)
+            spans.update({f"r{r}c{c}": (0, 0) for c in range(1, len(xs) - 1)})
+            continue
         if not band:
             continue
         for box in band:
@@ -312,7 +382,6 @@ def _shaded(drawings, page, lines):
         xs = _edges(group)
         rows = [(group[0][0].y0, group[0][0].y1)]
         bands = [group[0]]
-        gaps = []  # White areas between two bands, which can hold several rows.
         inside = [ln for ln in lines if rows[0][0] <= _middle(ln) < rows[0][1]
                   and xs[0] - EDGE <= ln.bbox[0] <= xs[-1]]
         if not inside:
@@ -331,7 +400,6 @@ def _shaded(drawings, page, lines):
             if bottom - top > size and not _white_row(between, top, bottom, merged, size):
                 break
             if bottom - top > size:
-                gaps.append(len(rows))
                 rows.append((top, bottom))
                 bands.append(None)
             rows.append((max(top, bottom) if bottom - top > size else top, band[0].y1))
@@ -347,47 +415,44 @@ def _shaded(drawings, page, lines):
                                  for left, right in zip(xs, xs[1:]))), default=page.height)
         single = len(group) == 1
         table = [ln for ln in near if rows[0][0] <= _middle(ln) < rows[-1][1]]
-        rules = _row_rules(drawings, xs)
-        height = _one_line_height(group, table, xs)
-        for i in reversed(gaps):
-            top, bottom = rows[i]
-            own = [ln for ln in table if top <= _middle(ln) < bottom]
-            split = _split_white(own, xs, size, rules, _wrap(table, xs, size), height)
-            tops = [top, *(min(ln.bbox[1] for ln in part) for part in split[1:]), bottom]
-            rows[i:i + 1] = zip(tops, tops[1:])
-            bands[i:i + 1] = [None] * len(split)
-        above = _outside_row([ln for ln in near if _middle(ln) < rows[0][0]],
-                             rows[0][0], xs, size, 1.6, up=True)
-        if not single and _filled(above, xs) >= 2:
-            split = _split_white(above, xs, size, rules, _wrap(table + above, xs, size), height)
-            tops = [min(ln.bbox[1] for ln in part) for part in split]
-            rows[:0] = zip([tops[0] - 2, *tops[1:]], [*tops[1:], rows[0][0]])
-            bands[:0] = [None] * len(split)
+        above = _outside_row(
+            [ln for ln in near if _middle(ln) < rows[0][0]], rows[0][0], xs, size, 1.6, up=True)
         below = _outside_row([ln for ln in near if rows[-1][1] <= _middle(ln) < later],
                              rows[-1][1], xs, size, 3.2)
-        parts = [below] if below else []
-        if not single and below:
-            # Text far below that fills one column is a note, not a sparse last row.
-            areas = list(_stretches(below, 1.6 * size))
-            while len(areas) > 1 and _filled(areas[-1], xs) < 2:
-                below = [ln for area in areas[:-1] for ln in area]
-                areas.pop()
-            parts = _split_white(below, xs, size, rules, _wrap(table + below, xs, size), height)
-        elif below:
-            # Only the header is coloured: blank strips are the remaining evidence.
-            parts = list(_stretches(below, .9 * size))
-            if len(parts) == 1:
-                parts = list(_baselines(below))
-            while parts and _filled(parts[-1], xs) < 2:
-                parts.pop()
-        for i, part in enumerate(parts):
-            if not single and _filled(part, xs) < 2:
-                break
-            if _filled(part, xs) >= 1:
-                end = (parts[i + 1][0].bbox[1] if i + 1 < len(parts)
-                       else max(ln.bbox[3] for ln in part) + 2)
-                rows.append((rows[-1][1], end))
-                bands.append(None)
+        # Text far below that fills one column is a note, not a sparse last row.
+        areas = list(_stretches(below, (.9 if single else 1.6) * size))
+        while areas and len(_columns(areas[-1], xs)) < 2:
+            areas.pop()
+        below = [ln for area in areas for ln in area]
+        if len(_columns(above, xs)) < 2:
+            above = []
+        spare = [height for top, bottom in rows
+                 if (own := [ln for ln in table if top <= _middle(ln) < bottom])
+                 and (height := _spare(own, top, bottom)) >= size]
+        spacing = _Spacing(xs, size, _row_rules(drawings, xs), _wrap(above + table + below, xs, size),
+                           median_low(spare) if spare else 1.7 * size, not single)
+        areas = [([ln for ln in table if top <= _middle(ln) < bottom], top, bottom, band)
+                 for (top, bottom), band in zip(rows, bands)]
+        if above:
+            areas.insert(0, (above, None, rows[0][0], None))
+        if below:
+            areas.append((below, rows[-1][1], None, None))
+        start, end = rows[0][0], rows[-1][1]
+        rows, bands, certain = [], [], not single
+        for own, top, bottom, band in areas:
+            parts = _rows_in(own, spacing, top, bottom) if own else [([], True)]
+            if own is below:
+                while len(parts) > 1 and len(_columns(parts[-1][0], xs)) < 2:
+                    parts.pop()  # Text below the closing line of the table.
+            certain = certain and all(sure for _, sure in parts)
+            for i, (part, _) in enumerate(parts):
+                rows.append(top if top is not None and i == 0 else min(ln.bbox[1] for ln in part))
+                bands.append(band)
+        if above:
+            rows[0] = start = rows[0] - 2
+        if below:
+            end = max(ln.bbox[3] for part, _ in parts for ln in part) + 2
+        rows = list(zip(rows, [*rows[1:], end]))
         bounds = (xs[0], rows[0][0], xs[-1], rows[-1][1])
         members = [ln for ln in lines if bounds[1] <= _middle(ln) < bounds[3]
                    and xs[0] - EDGE <= ln.bbox[0] < xs[-1]]
@@ -397,22 +462,57 @@ def _shaded(drawings, page, lines):
         if _has_column_rules(drawings, xs, bounds[1], bounds[3]):
             continue
         spans = _shaded_spans(rows, bands, grid, xs, members, size)
-        yield members, bounds, grid, spans, single
+        yield members, bounds, grid, spans, not certain
+
+
+_LABELS = re.compile(rf"(\S*?)([{SUPERSCRIPTS}]+)(?=\s|$|[^\w\s])")
 
 
 def _raise_labels(table, grid, members):
-    """Copy raised labels from the page lines into the extracted cells."""
-    if not any(c in SUPERSCRIPTS for line in members for c in line.text):
+    """Raise the labels of the page lines inside the cells that the extractor returned.
+
+    It writes a label as an ordinary character, sometimes on a line of its own or over
+    the border in the next cell. A label without a clear place stays as it is.
+    """
+    for line in members:
+        for match in _LABELS.finditer(line.text):
+            word = match[1]
+            if not line.text[:match.end(1)].strip():
+                # The label opens this run of text, but can touch the word of the cell before.
+                word = next((ln.text.split()[-1] for ln in members if ln is not line
+                             and abs(ln.bbox[2] - line.bbox[0]) <= .15 * ln.font_size
+                             and ln.bbox[1] <= _middle(line) <= ln.bbox[3]), "")
+            word, label = re.escape(plain(word)), re.escape(plain(match[2]))
+            for r, row in enumerate(table.rows):
+                cells = [c for c, box in enumerate(row.cells) if box
+                         and box[1] <= _middle(line) <= box[3]
+                         and box[0] - EDGE <= line.bbox[2] and line.bbox[0] <= box[2] + EDGE]
+                if cells and _raise_in(grid[r], cells, word, label, match[2]):
+                    break
+
+
+def _raise_in(row, cells, word, label, mark):
+    def replace(c, pattern, text):
+        found = list(re.finditer(pattern, plain(row[c] or "")))
+        if len(found) != 1:
+            return False
+        a, b = found[0].span()
+        row[c] = (row[c][:a] + text(found[0]) + row[c][b:]).strip()
         return True
-    for r, row in enumerate(table.rows):
-        for c, box in enumerate(row.cells):
-            own = [ln for ln in members if box and _inside(ln, box)]
-            text = "\n".join(ln.text.strip() for group in _baselines(own) for ln in group)
-            if any(ch in SUPERSCRIPTS for ch in text):
-                if "".join(plain(text).split()) != "".join(plain(grid[r][c] or "").split()):
-                    return False
-                grid[r][c] = text
-    return True
+
+    if any(replace(c, rf"(?<!\S)({word})\s*{label}(?!\w)", lambda m: m[1] + mark) for c in cells):
+        return True
+    if not word:
+        return False
+    for c, following in zip(cells, [*cells[1:], None]):
+        # The label comes first when the extractor sorts it above its word.
+        if replace(c, rf"^{label}\s+({word})(?!\S)", lambda m: m[1] + mark):
+            return True
+        if (following is not None and re.search(rf"(?<!\S){word}$", plain(row[c] or ""))
+                and replace(following, rf"^{label}(?=\s|[A-Z]|$)\s*", lambda m: "")):
+            row[c] += mark
+            return True
+    return False
 
 
 def _ruled(source, drawings, lines):
@@ -436,8 +536,8 @@ def _ruled(source, drawings, lines):
         extracted = Counter(c for row in grid for value in row for c in plain(value or "")
                             if not c.isspace())
         if (original == extracted and len(grid) == len(ys)
-                and all(len(row) == len(xs) for row in grid)
-                and _raise_labels(table, grid, members)):
+                and all(len(row) == len(xs) for row in grid)):
+            _raise_labels(table, grid, members)
             exact = True
         elif xs and ys:
             grid = _grid_from_lines(members, xs, ys)
@@ -455,7 +555,7 @@ def _ruled(source, drawings, lines):
 
 def _wrap(lines, xs, size):
     """Line spacing inside a cell. Lines further apart than this belong to rows."""
-    return min(min(_steps(lines, xs, size), default=size), 1.7 * size)
+    return min(min(_steps(lines, xs, size), default=1.2 * size), 1.7 * size)
 
 
 def _baselines(lines):

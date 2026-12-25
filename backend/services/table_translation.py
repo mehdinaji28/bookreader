@@ -51,7 +51,7 @@ def validate_cells(raw, source):
         if has_words(original) and not has_words(value):
             errors.append((key, "مدل متن سلول را حذف کرد"))
             continue
-        value = restore_markers(original, value)
+        value = restore_markers(original, value, cell=True)
         numbers = QUANTITY.findall(original)
         if list(map(_normalize, numbers)) != list(map(_normalize, QUANTITY.findall(value))):
             errors.append((key, "مدل مقدار عددی یا واحد سلول را تغییر داد"))

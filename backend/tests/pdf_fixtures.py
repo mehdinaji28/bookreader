@@ -1,3 +1,5 @@
+import random
+
 import fitz
 
 
@@ -67,3 +69,38 @@ def tight_table(page, rows, step=16, *, shade=(), skip=(), rules=(), top=100, si
         if r in rules:
             page.draw_line((xs[0], y + step), (xs[-1], y + step))
     return top + step * len(rows)
+
+
+def random_table(seed):
+    """A shaded table with random spacing, colours and wrapped cells: (draw, expected cells)."""
+    rng = random.Random(seed)
+    words = "small tools people paper cards lists group reading rooms plain simple local table".split()
+    size, pad = rng.choice([8, 9, 10, 11, 12]), rng.choice([2, 3, 4, 5, 7, 9])
+    lead, cols, count = rng.choice([1.15, 1.2, 1.3]) * size, rng.randint(2, 5), rng.randint(3, 8)
+    shade = rng.choice([range(0, count, 2), range(1, count, 2), [0], [0, count - 1],
+                        [r for r in range(count) if r % 4 < 2]])
+    rules, head = rng.random() < .3, pad * rng.choice([1, 1, 1.5])
+    wrapped, width = rng.choice([0, .3, .6]), 480 / cols
+    rows = []
+    for r in range(count):
+        row = [[rng.choice(words) for _ in range(rng.randint(2, 4) if r and rng.random() < wrapped else 1)]
+               for _ in range(cols)]
+        if 0 < r < count - 1 and rng.random() < .2:  # A last row with one cell looks like a note.
+            row[rng.randrange(1, cols)] = []
+        rows.append([[cell[0].capitalize(), *cell[1:]] if cell else [] for cell in row])
+
+    def draw(page):
+        y = 100
+        for r, row in enumerate(rows):
+            inset = pad if r else head
+            bottom = y + 2 * inset + lead * max(map(len, row))
+            for c, cell in enumerate(row):
+                if r in shade:
+                    page.draw_rect((50 + c * width, y, 50 + (c + 1) * width, bottom), color=None, fill=SHADE)
+                for i, text in enumerate(cell):
+                    page.insert_text((56 + c * width, y + inset + lead * i + .85 * size), text, fontsize=size)
+            y = bottom
+            if rules:
+                page.draw_line((50, y), (530, y), width=.5)
+
+    return draw, [["\n".join(cell) for cell in row] for row in rows]

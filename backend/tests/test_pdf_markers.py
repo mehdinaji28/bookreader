@@ -104,6 +104,14 @@ def test_plain_numbers_stay(client, tmp_path):
     ("One and a half⁵ hours.", "حدود 1.5 ساعت.", "حدود 1.5 ساعت.⁵"),
     ("Use 25 m² or 10⁹ or x² here.", "اینجا یک میلیارد.", "اینجا یک میلیارد."),
     ("No marker.", "بدون شماره 26.", "بدون شماره 26."),
+    ("Take vitamin C¹² daily.", "روزانه ویتامین C بخورید.", "روزانه ویتامین C بخورید.¹²"),
+    ("Group A¹ was small.", "گروه A کوچک بود.", "گروه A کوچک بود.¹"),
+    ("Phase 2² is over.", "فاز 2 تمام شد.", "فاز 2 تمام شد.²"),
+    ("Plan A² is ready.", "طرح A آماده است.", "طرح A آماده است.²"),
+    ("Cards⁷ ⁸ here.", "کارت⁷⁸ اینجا.", "کارت⁷ ⁸ اینجا."),
+    ("Cards⁷ ⁸ here.", "کارت⁷ ⁸ اینجا.", "کارت⁷ ⁸ اینجا."),
+    ("Cards⁷⁸ here.", "کارت⁷⁸ اینجا.", "کارت⁷⁸ اینجا."),
+    ("Revenue² grew.", "درآمد 2 برابر شد.", "درآمد 2 برابر شد.²"),
     ("Use 26 cards.²⁶", "از 26 کارت [26]", "از 26 کارت²⁶"),
     ("See [26] here.²⁶", "اینجا [26] را ببینید.", "اینجا [26] را ببینید.²⁶"),
 ])
@@ -119,10 +127,21 @@ def test_letter_marker_written_plainly_is_raised(source, text):
 
 @pytest.mark.parametrize("source", [
     "The gap is 10⁻⁹ m wide.", "It covers 25 mi² of land.", "Use 3 yd² of cloth.",
-    "A 6 in² tile.", "The rate is 4 s⁻¹ here."])
+    "A 6 in² tile.", "The rate is 4 s⁻¹ here.", "It used the ¹⁴C method.", "The ¹³¹I dose.",
+    "E = mc² holds.", "The area is πr² here.", "The R² value.", "It is 2¹⁰ bytes.", "The 5ᵗʰ group.",
+    "It grows as O(n²).", "A² + B² = C²", "The cost is 2ⁿ steps.", "It is 5² here."])
 def test_units_and_negative_powers_are_not_markers(source):
     assert find_markers(source) == []
     assert restore_markers(source, "ترجمه.") == "ترجمه."
+
+
+@pytest.mark.parametrize("source,markers", [
+    ("¹A note opens here.", ["¹"]), ("Table 3² and Figure 1ᵃ", ["²", "ᵃ"]), ("Costs 300¹ now.", ["¹"]),
+    ("Cards⁷ + lists", ["⁷"]), ("Done. ¹In that year", ["¹"]),
+    # The text alone cannot tell these apart. A lone small letter with ² reads as a power.
+    ("The value x² is here.", [])])
+def test_labels_after_a_letter_or_number(source, markers):
+    assert find_markers(source) == markers
 
 
 def test_marker_after_a_plain_word_in_is_kept():
@@ -177,3 +196,29 @@ def test_adjacent_markers_stay_separate(client, tmp_path, gap, expected, detache
 
 def test_trailing_markers_are_ignored_together():
     assert without_trailing_marker("Done.⁷ ⁸ ") == "Done."
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_inline_code_on_the_baseline_is_not_a_marker(client, tmp_path, detached):
+    """The box of the small font ends higher than the box of the text, on one baseline."""
+    def draw(page):
+        x = run(page, 50, 100, "Set the value of ", 12, "cobo")
+        end = run(page, x, 100, "k", 9)
+        if detached:
+            run(page, 50, 300, "Another sentence is on this page.", 12, "cobo")
+        end = run(page, end, 100, " to ", 12, "cobo")
+        end = run(page, end, 100, "5", 9)
+        run(page, end, 100, " now.", 12, "cobo")
+
+    # Text drawn after another sentence stays in its own block, as before.
+    expected = ["Set the value of k", "to 5 now."] if detached else ["Set the value of k to 5 now."]
+    found = [text.strip() for text in sources(client, tmp_path, draw)]
+    assert [text for text in found if not text.startswith("Another")] == expected
+
+
+def test_raised_label_beside_a_font_with_a_deep_box(client, tmp_path):
+    def draw(page):
+        x = run(page, 50, 100, "Small tools are useful.", 12, "cobo")
+        run(page, x, 95.5, "7", 7)
+
+    assert sources(client, tmp_path, draw) == ["Small tools are useful.⁷"]
