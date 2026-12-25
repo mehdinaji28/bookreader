@@ -8,6 +8,7 @@ import httpx
 from fastapi.concurrency import run_in_threadpool
 
 from . import ollama_service as ollama
+from .markers import restore_markers
 from .paragraph_prompt import PROMPT_VERSION, select_context
 from .table_translation import translate_table
 from .translation_repository import TranslationKey, Version
@@ -78,7 +79,7 @@ class ParagraphTranslation:
             pieces = [physical[s.start:s.end] for s in p.sources if s.page == page]
             result.append(dict(paragraph_id=p.paragraph_id, source="\n\n".join(pieces),
                                pages=list(dict.fromkeys(s.page for s in p.sources)),
-                               block_kind=p.kind, **self.entry(key, entry)))
+                               block_kind=p.kind, translatable=p.translatable, **self.entry(key, entry)))
         return result
 
     async def _generate(self, p, key, req):
@@ -129,7 +130,7 @@ class ParagraphTranslation:
             if current != prefix and current != last_saved:
                 await checkpoint()
             raise
-        return Version(current, model=usage.model, prompt_version=PROMPT_VERSION,
+        return Version(restore_markers(p.text, current), model=usage.model, prompt_version=PROMPT_VERSION,
                        settings=tuple((k, str(v)) for k, v in options.items()))
 
     def stop(self, job):
@@ -253,7 +254,7 @@ class ParagraphTranslation:
                 await asyncio.wait({task}, timeout=.2)
             if disconnected and await disconnected():
                 raise asyncio.CancelledError
-            return Version(task.result(), "refined", model, "refine-v1",
+            return Version(restore_markers(p.text, task.result(), draft), "refined", model, "refine-v1",
                            tuple((k, str(v)) for k, v in ollama.generation_options(0.35).items()))
         finally:
             self.refinements.discard(task)

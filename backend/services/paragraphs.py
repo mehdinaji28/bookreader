@@ -22,11 +22,27 @@ QUANTITY = re.compile(
 )
 
 
+# Footnote markers: superscript digits and letters, without q.
+SUPERSCRIPT_LETTERS = "ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ"
+SUPERSCRIPTS = "⁰¹²³⁴⁵⁶⁷⁸⁹" + SUPERSCRIPT_LETTERS
+_NO_MARKERS = str.maketrans("", "", SUPERSCRIPTS)
+
+
+def has_letters(text):
+    """A raised note label such as ᵃ is not a word to translate."""
+    return any(ch.isalpha() for ch in text.translate(_NO_MARKERS))
+
+
+def has_words(value):
+    """Whether a cell holds more than quantities, units, symbols and note labels."""
+    return has_letters(QUANTITY.sub("", value.translate(_NO_MARKERS)))
+
+
 def text_cells(grid):
     """Keep empty cells, quantities and numeric units such as 7B local."""
     for r, row in enumerate(grid or ()):
         for c, value in enumerate(row):
-            if any(ch.isalpha() for ch in QUANTITY.sub("", value)):
+            if has_words(value):
                 yield f"r{r}c{c}", value
 
 
@@ -60,7 +76,7 @@ class Paragraph:
     def translatable(self):
         if self.kind == "table":
             return any(text_cells(self.cells))
-        return self.kind not in {"code", "protected"}
+        return self.kind not in {"code", "protected"} and has_letters(self.text)
 
     def __post_init__(self):
         if not self.text.strip() or not self.sources or not self.anchor:

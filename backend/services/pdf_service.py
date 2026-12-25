@@ -4,7 +4,7 @@ from threading import RLock
 
 import fitz  # PyMuPDF
 
-from . import pdf_cleanup, pdf_structure, pdf_tables
+from . import pdf_cleanup, pdf_markers, pdf_structure, pdf_tables
 
 # FastAPI dispatches PDF work to worker threads. Serialize access to MuPDF,
 # including rendering and deletion, and keep only detached text in the LRU.
@@ -42,6 +42,7 @@ def _process(doc, number, profile):
     source = doc[number - 1]
     page = pdf_structure.extract(source)
     pdf_cleanup.remove_margins(page, profile)
+    pdf_markers.attach_markers(source, page)
     pdf_tables.group_tables(source, page)
     pdf_cleanup.classify(page)
     pdf_cleanup.clean_body(page)

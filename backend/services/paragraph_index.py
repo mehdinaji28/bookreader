@@ -3,8 +3,14 @@ from . import pdf_service
 from .paragraphs import Paragraph, Source, VirtualPages, STRUCTURE_VERSION
 
 # Version 3 groups PDF table cells under one physical address.
+# Version 4 reads coloured tables without rules and joins note markers to their word.
+# Version 5 splits runs of white table rows and corrects where note markers are placed.
+# Version 6 finds all shaded rows with one rule and raised labels by their baseline.
+# Version 7 keeps narrow columns, boxes behind a row and merged cells of coloured tables.
+# Version 8 keeps sparse table rows and a number above a title apart.
+# Version 9 ignores table colours that do not match the columns of the text.
 # DOCX and EPUB retain their original identities.
-PDF_STRUCTURE_VERSION = 3
+PDF_STRUCTURE_VERSION = 9
 
 
 def _source(page, block):

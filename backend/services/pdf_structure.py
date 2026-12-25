@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 
 import fitz
 
+from .markers import LABEL, next_marker, superscript
+
 Box = tuple[float, float, float, float]
 Source = tuple[int, int]  # 1-based page number, 0-based block index
 
@@ -92,20 +94,85 @@ class PDFPage:
         return "\n\n".join(b.clean_text for b in self.blocks if b.clean_text)
 
 
+# How far above the baseline of its text a note label sits, as a share of the text size.
+RAISED = .12
+CLEARLY_RAISED = .25
+
+
+def visible(span):
+    return [c for c in span["chars"] if not c["c"].isspace()]
+
+
+def baseline(span):
+    """Where the visible characters stand. The box of a run also depends on its font."""
+    return visible(span)[0]["origin"][1]
+
+
+def _gap_before(spans, i):
+    """Blank distance left of a run. Its own box can contain the space around it."""
+    left = min(c["bbox"][0] for c in visible(spans[i]))
+    before = [c["bbox"][2] for span in spans[:i] for c in visible(span)]
+    return left - max(before) if before else 0
+
+
+def _line_text(spans, main, characters):
+    """Join the runs of a line, writing small raised note labels as superscripts.
+
+    `characters` returns the same runs with a position for every character. Only a line
+    that can hold a label needs it.
+    """
+    text = ""
+    for i, span in enumerate(spans):
+        part = span["text"]
+        label = part.strip()
+        following = "".join(s["text"] for s in spans[i + 1:]).lstrip()
+        size = main["size"]
+        lift = 0
+        if span is not main and LABEL.fullmatch(label) and span["size"] <= 1.05 * size:
+            detailed = characters()
+            lift = baseline(detailed[spans.index(main)]) - baseline(detailed[i])
+        # The note itself can open with a label as large as its small text.
+        small = span["size"] <= .9 * size and lift >= RAISED * size
+        opening = not text.strip() and lift >= CLEARLY_RAISED * size
+        if (small or opening) and not following.startswith(("/", "⁄")):
+            mark = superscript(label)
+            if text.strip():
+                gap = _gap_before(detailed, i)
+                # After a real space the label belongs to the next word, as in the ¹⁴C.
+                before = text.rstrip()
+                if gap > .2 * size:
+                    before += " "
+                else:
+                    before += next_marker(before, gap, size)
+                text = before + mark + part[len(part.rstrip()):]
+            else:
+                text += mark + ("" if following and not following[0].isalnum() else " ")
+        else:
+            text += part
+    return text
+
+
 def extract(page: fitz.Page) -> PDFPage:
     flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
     text_page = page.get_textpage(flags=flags)
     data = text_page.extractDICT()
     number = page.number + 1
     blocks = []
-    for block in data["blocks"]:
+    raw = []
+
+    def characters(b, r):
+        if not raw:
+            raw.extend(text_page.extractRAWDICT()["blocks"])
+        return raw[b]["lines"][r]["spans"]
+
+    for b, block in enumerate(data["blocks"]):
         lines = []
-        for row in block.get("lines", []):
+        for r, row in enumerate(block.get("lines", [])):
             spans = row["spans"]
-            text = "".join(s["text"] for s in spans)
+            font = max(spans, key=lambda s: len(s["text"].strip()))
+            text = _line_text(spans, font, lambda: characters(b, r))
             if not text.strip():
                 continue
-            font = max(spans, key=lambda s: len(s["text"].strip()))
             lines.append(PDFLine(
                 text, tuple(row["bbox"]), font["font"], font["size"],
                 bool(font["flags"] & fitz.TEXT_FONT_BOLD), number,

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { changeVersion, getParagraphs, streamParagraphs, stopParagraphJob, errorMessage } from '../services/api';
 
-export const translatable = row => row.block_kind === 'table'
-  ? row.translatable === true : !['code', 'protected'].includes(row.block_kind);
+export const translatable = row => row.translatable === true;
+// Text without letters is never sent to the model, but the reader's own edit of it is shown.
+export const readable = row => translatable(row) || row.kind === 'edited';
 
 // One instance per open document and language. Page changes keep the active stream.
 export default function useParagraphs({ docId, language, page, totalPages, model, paused, preload }) {
@@ -19,6 +20,8 @@ export default function useParagraphs({ docId, language, page, totalPages, model
   const targets = rows.filter(translatable);
   const count = targets.filter(r => r.text).length;
   const complete = targets.length > 0 && count === targets.length;
+  // A loaded page with only numbers or symbols has nothing to wait for.
+  const ready = rows.length > 0 && count === targets.length;
   const refresh = () => setReload(x => x + 1);
 
   useEffect(() => {
@@ -102,11 +105,11 @@ export default function useParagraphs({ docId, language, page, totalPages, model
       stop();
     }
     const next = page + 1;
-    if (!preload || page !== inheritedPreloadPage.current || (rows.length && !complete)) {
+    if (!preload || page !== inheritedPreloadPage.current || (rows.length && !ready)) {
       inheritedPreloadPage.current = null;
     }
     if (page === inheritedPreloadPage.current) return;
-    if (!preload || paused || !complete || busy || next > totalPages || scheduled.current.has(next)) return;
+    if (!preload || paused || !ready || busy || next > totalPages || scheduled.current.has(next)) return;
     const controller = new AbortController();
     getParagraphs(docId, next, language, controller.signal).then(result => {
       if (controller.signal.aborted || current.current) return;
@@ -118,7 +121,7 @@ export default function useParagraphs({ docId, language, page, totalPages, model
       if (!controller.signal.aborted) setError(errorMessage(err));
     });
     return () => controller.abort();
-  }, [docId, language, page, totalPages, paused, complete, rows.length, busy, preload, translate, stop]);
+  }, [docId, language, page, totalPages, paused, ready, rows.length, busy, preload, translate, stop]);
 
   const change = async (row, action, text) => {
     await yieldBackground();

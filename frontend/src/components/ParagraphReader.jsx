@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { FiCopy, FiEdit3, FiSquare } from 'react-icons/fi';
-import useParagraphs, { translatable } from '../lib/useParagraphs';
+import useParagraphs, { readable, translatable } from '../lib/useParagraphs';
 import { fa } from '../lib/ui';
 import { changeVersion, recordPosition, errorMessage } from '../services/api';
 import ConfirmDialog from './ConfirmDialog';
@@ -259,7 +259,7 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
         {row.pages.map(n => <button key={n} disabled={n === page} aria-label={'رفتن به صفحهٔ ' + fa(n)}
           onClick={() => { pendingJump.current = id; setActive(id); onPage(n); }}>{fa(n)}</button>)}
       </div>}
-      {!canTranslate ? <pre dir="auto" className="whitespace-pre-wrap">{row.source}</pre> :
+      {!readable(row) ? <pre dir="auto" className="whitespace-pre-wrap">{row.source}</pre> :
         draft(row) && !draft(row).single ? <div>
           <textarea aria-label={'ویرایش بند ' + fa(i+1)} dir="auto" rows={4} className="reading-fa"
             value={draft(row).value} onChange={e => updateDraft(row, e.target.value)} />
@@ -293,11 +293,11 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
               {row.text && <>
                 {row.kind !== 'raw' && <strong>{row.kind === 'edited' ? 'ویرایش‌شده' : 'روان‌شده'}</strong>}
                 {!table && <button disabled={!!busy} onClick={() => updateDraft(row, row.text, true)}><FiEdit3/> ویرایش</button>}
-                {!table && <button disabled={!!busy} onClick={() => change(row, 'refine')}>روان‌تر کن</button>}
+                {canTranslate && !table && <button disabled={!!busy} onClick={() => change(row, 'refine')}>روان‌تر کن</button>}
                 {row.can_undo && <button disabled={!!busy} onClick={() => change(row, 'undo')}>برگرداندن</button>}
                 <button aria-label="کپی ترجمهٔ بند" onClick={() => copy(row.text)}><FiCopy/></button>
               </>}
-              {(row.text || interrupted) && <button disabled={!!busy} onClick={() => restart(row)}>از اول</button>}
+              {canTranslate && (row.text || interrupted) && <button disabled={!!busy} onClick={() => restart(row)}>از اول</button>}
             </>}
           </div>
         </>}
@@ -312,7 +312,7 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
       onKeyDown={e => {
         if (e.key === 'Enter' && e.target === e.currentTarget) { e.preventDefault(); activate(row); }
       }}>
-      {table && !canTranslate ? <div className="cell col-span-full">{originalTable}</div> :
+      {table && !readable(row) ? <div className="cell col-span-full">{originalTable}</div> :
         image || mode === 'only' ? destination : swapped && mode === 'side' ? [destination,source] : [source,destination]}
     </section>;
   }
@@ -340,7 +340,7 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
         {(prefetching || busy?.background) && <small>پیش‌ترجمهٔ صفحهٔ {fa(prefetching || busy.number)}</small>}
       </div>
       <div className="flex flex-wrap gap-2 items-center">
-        {count > 0 && <button onClick={() => copy(rows.map(r => translatable(r) ? r.text : r.source).filter(Boolean).join('\n\n'))}>
+        {count > 0 && <button onClick={() => copy(rows.map(r => readable(r) ? r.text : r.source).filter(Boolean).join('\n\n'))}>
           <FiCopy/> کپی صفحه</button>}
         {complete && !editing && prose.length > 0 && <button disabled={!!busy} onClick={() => prose.forEach(r => updateDraft(r, r.text))}>ویرایش صفحه</button>}
         {complete && !editing && prose.some(r => r.kind !== 'edited') &&

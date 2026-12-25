@@ -89,3 +89,50 @@ def test_table_layout_survives_reopen(client, tmp_path):
         assert data["cells"][0][1] == "" and data["spans"]
     with pytest.raises(ValueError):
         doc["storage"].save_page(1, [replace(p, cells=(("altered",),))])
+
+
+@pytest.mark.parametrize("version", [3, 4, 5, 6, 7, 8])
+def test_pdf_reopens_with_new_structure(client, monkeypatch, version):
+    from db import library
+    from services import paragraph_index
+    from services.translation_repository import TranslationKey, Version
+    assert paragraph_index.PDF_STRUCTURE_VERSION == library.PDF_STRUCTURE_VERSION == 9
+    with monkeypatch.context() as old:
+        for module in (library, paragraph_index):
+            old.setattr(module, "PDF_STRUCTURE_VERSION", version)
+        key, doc = upload(client, TEST_DOCS / "sample.pdf")
+        p = doc["paragraph_index"].page(1)[0]
+        doc["reader"].visit(1, p.paragraph_id)
+        doc["translations"].save(TranslationKey.for_paragraph(p, "fa"), Version("old"), expected=0)
+        client.post(f"/api/document/{key}/release")
+    book, = client.get("/api/library").json()
+    assert book["document_id"] == key and book["last_page"] is None
+    info = client.post(f"/api/library/{key}/open").json()
+    assert info["last_page"] is None
+    assert not any(r["text"] for r in rows(client, "/api/document/" + info["document_id"]))
+    assert query("select count(*) from uploads") == [(1,)]
+    assert query("select text from translations") == [("old",)]
+    assert client.delete("/api/document/" + key).is_success
+    assert query("select count(*) from structures") == query("select count(*) from translations") == [(0,)]
+
+
+def test_docx_keeps_translations(client, tmp_path):
+    from docx import Document
+    from services.translation_repository import TranslationKey, Version
+    docx = Document()
+    docx.add_paragraph("A sentence.")
+    docx.add_paragraph("26")
+    docx.save(tmp_path / "book.docx")
+    key, doc = upload(client, tmp_path / "book.docx")
+    first, number = doc["paragraph_index"].page(1)
+    doc["reader"].visit(1, first.paragraph_id)
+    doc["translations"].save(TranslationKey.for_paragraph(first, "fa"), Version("ok"), expected=0)
+    # Rows saved before this rule counted a bare number as translatable text.
+    with main.app.state.db.session(write=True) as session:
+        session.execute(text("update paragraphs set translatable=1"))
+    client.post(f"/api/document/{key}/release")
+    info = client.post(f"/api/library/{key}/open").json()
+    url = "/api/document/" + info["document_id"]
+    assert info["last_paragraph_id"] == first.paragraph_id
+    assert [r["text"] for r in rows(client, url)] == ["ok", ""]
+    assert client.get("/api/library").json()[0]["translation_percent"] == 100
