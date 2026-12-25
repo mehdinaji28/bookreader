@@ -68,7 +68,7 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteError, setDeleteError] = useState(''); // shown inside the delete confirmation
-  const [leaving, setLeaving] = useState(null); // unsaved edits: { error } while the user decides
+  const [leaving, setLeaving] = useState(null); // unsaved edits: { file, error } while the user decides
   const [missing, setMissing] = useState(null);
   const [refresh, setRefresh] = useState(0);
   const recovery = useRef(null);
@@ -177,24 +177,70 @@ export default function App() {
     return () => window.removeEventListener('pagehide', release);
   }, [docId]);
 
+  // The browser's own warning before a tab with unsaved edits closes or reloads.
+  useEffect(() => {
+    if (!docId) return;
+    const warn = event => {
+      if (!reader.current?.hasUnsavedEdits()) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [docId]);
+
   const pickFile = (book = null) => {
     recovery.current = book;
     fileInputRef.current?.click();
   };
 
-  const enterBook = async (file, book) => {
+  // Both ways out of a book (the library, or `file` replacing it) ask here first.
+  // `edits` is the user's answer: 'save' or 'discard'. False means stay in the book.
+  const settleEdits = async (edits, file) => {
+    if (!edits && reader.current?.hasUnsavedEdits()) {
+      setLeaving({ file });
+      return false;
+    }
+    if (edits === 'save') {
+      setUploading(true);
+      setLeaving({ file });
+      try {
+        await reader.current?.saveEdits();
+      } catch (err) {
+        setLeaving({ file, error: 'ویرایش ذخیره نشد: ' + errorMessage(err) });
+        setUploading(false);
+        return false;
+      }
+    }
+    setLeaving(null);
+    return true;
+  };
+
+  // The position is a convenience: a failure is reported but never blocks leaving.
+  const savePosition = async () => {
+    try {
+      await reader.current?.flushPosition();
+      return '';
+    } catch (err) {
+      return 'آخرین موقعیت مطالعه ثبت نشد: ' + errorMessage(err);
+    }
+  };
+
+  const enterBook = async (file, book, edits) => {
     if (uploading) return;
     const problem = file && fileProblem(file);
     if (problem) {
       setError(problem);
       return;
     }
+    if (!await settleEdits(edits, file)) return;
     try {
       setUploading(true);
       setError('');
-      if (docId) await reader.current?.flushPosition();
+      const positionProblem = await savePosition();
       const info = file ? await uploadFile(file, book?.document_id) : await openBook(book.document_id);
       if (docId) releaseDocument(docId);
+      setError(positionProblem);
       setMissing(null);
       setDocId(info.document_id);
       setDocInfo({ ...info, deleteId: book?.document_id ?? info.document_id });
@@ -225,37 +271,20 @@ export default function App() {
     resetConversation();
   };
 
-  // Every way back to the library comes through here. `edits` is the user's
-  // answer about unsaved edits: 'save' or 'discard'.
+  // Every way back to the library comes through here.
   const returnToLibrary = async (edits) => {
     if (uploading) return;
-    if (!edits && reader.current?.hasUnsavedEdits()) {
-      setLeaving({});
-      return;
-    }
+    if (!await settleEdits(edits)) return;
     setUploading(true);
-    if (edits === 'save') {
-      setLeaving({});
-      try {
-        await reader.current?.saveEdits();
-      } catch (err) {
-        setLeaving({ error: 'ویرایش ذخیره نشد: ' + errorMessage(err) });
-        setUploading(false);
-        return;
-      }
-    }
-    setLeaving(null);
-    try {
-      await reader.current?.flushPosition();
-      await releaseDocument(docId);
-      closeDocument();
-    } catch (err) {
-      if (err.response?.status === 404) closeDocument();
-      setError(errorMessage(err));
-    } finally {
-      setUploading(false);
-    }
+    const positionProblem = await savePosition();
+    // Not awaited: the server may first finish a translation another window shares.
+    releaseDocument(docId);
+    closeDocument();
+    setError(positionProblem);
+    setUploading(false);
   };
+
+  const leave = (edits) => (leaving.file ? enterBook(leaving.file, null, edits) : returnToLibrary(edits));
 
   const askDelete = (book) => {
     setDeleteError('');
@@ -527,13 +556,13 @@ export default function App() {
       <ConfirmDialog
         open={Boolean(leaving)}
         title="ویرایش‌های ذخیره‌نشده"
-        body="در این کتاب ویرایش‌هایی دارید که هنوز ذخیره نشده‌اند. اگر بدون ذخیره برگردید، از بین می‌روند."
+        body="در این کتاب ویرایش‌هایی دارید که هنوز ذخیره نشده‌اند. اگر بدون ذخیره ادامه دهید، از بین می‌روند."
         safe
         busy={uploading}
         error={leaving?.error}
-        confirmLabel="ذخیره و بازگشت"
-        onConfirm={() => returnToLibrary('save')}
-        other={{ label: 'بازگشت بدون ذخیره', onClick: () => returnToLibrary('discard') }}
+        confirmLabel={leaving?.file ? 'ذخیره و باز کردن' : 'ذخیره و بازگشت'}
+        onConfirm={() => leave('save')}
+        other={{ label: leaving?.file ? 'باز کردن بدون ذخیره' : 'بازگشت بدون ذخیره', onClick: () => leave('discard') }}
         onCancel={() => setLeaving(null)}
       />
 

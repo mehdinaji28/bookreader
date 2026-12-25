@@ -82,9 +82,10 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
   }, [page, pageData, ready, loading, selected, image, positionRef, sendPosition]);
 
   useImperativeHandle(ref, () => ({
+    // Record the last position, with one more try if that fails.
     flushPosition: () => {
       const queue = positionRef.current;
-      return queue.unsent ? sendPosition() : queue.pending.catch(sendPosition);
+      return (queue.unsent ? sendPosition() : queue.pending).catch(sendPosition);
     },
     hasUnsavedEdits: () => Object.values(latestDraftsRef.current).some(unsaved),
     saveEdits,

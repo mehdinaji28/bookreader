@@ -3,6 +3,7 @@ Requires Chrome (or TEST_CHROME) and the same dependencies as browser_memory.
 Add "persistence" or "fixes" to run one part; the parts can run side by side.
 """
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import threading
 import time
 
 from fastapi.responses import JSONResponse
+import httpx
 
 from browser_memory import browser_tools, run, main, calls, delete_errors, wait, ROOT
 
@@ -18,6 +20,7 @@ requests = []
 fail_list = [True]
 deletes = []
 save_errors = []  # one item per save: True fails it
+position_errors = {}  # "code": every position request fails with it
 held = {}  # "gate": the next position request waits for it before reaching the database
 
 
@@ -35,6 +38,8 @@ async def simulate(request, call_next):
         await asyncio.sleep(.3)
     if request.url.path.endswith("/versions") and save_errors and save_errors.pop(0):
         return JSONResponse({"detail": "test-save"}, status_code=409)
+    if request.url.path.endswith("/position") and position_errors:
+        return JSONResponse({"detail": "test-position"}, status_code=position_errors["code"])
     if request.url.path.endswith("/position") and "gate" in held:
         gate = held.pop("gate")
         held["entered"].set()
@@ -171,10 +176,13 @@ def fixes(ws, url, path):
         for kind in ("keyDown", "keyUp"):
             send("Input.dispatchKeyEvent", type=kind, key=name, code=name, **more)
 
-    def upload(source):
+    def choose(source):
         node = send("DOM.getDocument")["root"]["nodeId"]
         target = send("DOM.querySelector", nodeId=node, selector="input[type=file]")["nodeId"]
         send("DOM.setFileInputFiles", nodeId=target, files=[str(source)])
+
+    def upload(source):
+        choose(source)
         check("!!document.querySelector('[data-pid]')")
 
     def on_page(number):
@@ -351,6 +359,124 @@ def fixes(ws, url, path):
     check("document.querySelector('.library-card').innerText.includes('sample.docx')")
     assert len(deletes) == 3 and len(set(deletes)) == 1
     print("failed deletion: message, cancel and retry in the dialog OK", flush=True)
+
+    # 15. Unsaved edits when another document replaces the book, or the tab closes
+    docx = ROOT / "test_docs/sample.docx"
+    warns = """(() => {const e = new Event('beforeunload', {cancelable: true});
+        window.dispatchEvent(e); return e.defaultPrevented})()"""
+
+    def title(name):
+        check(f"document.querySelector('header [aria-haspopup=menu]')?.innerText.includes('{name}')"
+              " && !!document.querySelector('[data-pid]')")
+
+    def open_book():
+        js("""Array.from(document.querySelectorAll('.library-card')).find(c => c.innerText.includes('book.pdf'))
+            .querySelector('.library-open').click()""")
+        title("book.pdf")
+
+    upload(path)
+    press("ترجمهٔ صفحه")
+    press("ویرایش صفحه")
+    assert not js(warns)
+    type_in(0, "Kept edit.")
+    assert js(warns)
+    uploads = requests.count("/api/upload")
+    choose(ROOT / "backend/tests/browser_library.py")  # a wrong file is refused before any question
+    check("!!document.querySelector('[role=alert]')")
+    assert not js(f"!!{dialog}")
+    choose(docx)
+    press("انصراف", dialog)
+    typed(0, "Kept edit.")
+    save_errors[:] = [True]
+    choose(docx)
+    press("ذخیره و باز کردن", dialog)
+    check(f"{dialog}?.innerText.includes('test-save')")
+    press("انصراف", dialog)
+    typed(0, "Kept edit.")
+    assert requests.count("/api/upload") == uploads
+    choose(docx)
+    press("ذخیره و باز کردن", dialog)
+    title("sample.docx")
+    assert not js(warns)
+    assert requests.count("/api/upload") == uploads + 1
+    click("#return-library")
+    in_library(2)
+    open_book()
+    shows("Kept edit.")
+    press("ویرایش صفحه")
+    type_in(0, "Dropped edit.")
+    choose(docx)
+    press("باز کردن بدون ذخیره", dialog)
+    title("sample.docx")
+    click("#return-library")
+    in_library(2)
+    open_book()
+    shows("Kept edit.")
+    assert not js("document.body.innerText.includes('Dropped edit.')")
+    print("unsaved edits before a new document or closing the tab OK", flush=True)
+
+    # 16. A failing position request never traps the reader
+    time.sleep(.4)
+    position_errors["code"] = 503
+    js("document.querySelectorAll('[data-pid]')[1].click()")
+    click("#return-library")
+    in_library(2)
+    check("document.body.innerText.includes('موقعیت مطالعه ثبت نشد')")
+    position_errors.clear()
+    open_book()
+    time.sleep(.4)
+    position_errors["code"] = 404
+    js("document.querySelectorAll('[data-pid]')[0].click()")
+    choose(docx)
+    title("sample.docx")
+    check("document.body.innerText.includes('موقعیت مطالعه ثبت نشد')")
+    position_errors.clear()
+    click("#return-library")
+    in_library(2)
+    assert not js("document.body.innerText.includes('موقعیت مطالعه ثبت نشد')")
+    print("leaving and replacing a book when its position fails OK", flush=True)
+
+    # 17. Leaving does not wait for a translation that another reader shares
+    generate = main.ollama_service.stream_translate
+    entered, release = threading.Event(), threading.Event()
+
+    async def delayed(*args, **kwargs):
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 20)
+        async for token in generate(*args, **kwargs):
+            yield token
+
+    open_book()
+    click("button[aria-label*=بعد]")
+    on_page("۲")
+    first, = main.documents
+    pid = js("document.querySelector('[data-pid]').dataset.pid")
+    main.ollama_service.stream_translate = delayed
+    with httpx.Client(base_url=url, trust_env=False, timeout=30) as client, ThreadPoolExecutor(1) as pool:
+        try:
+            js("document.querySelector('[data-pid]').click()")
+            assert entered.wait(5)
+            book = next(b for b in client.get("/api/library").json() if b["filename"] == "book.pdf")
+            second = client.post(f"/api/library/{book['document_id']}/open").json()["document_id"]
+            service = main.documents[second]["paragraphs"]
+            shared = pool.submit(client.post, f"/api/document/{second}/translate/stream", json={"paragraph_id": pid})
+            wait(lambda: any(len(jobs) == 2 for jobs in list(service.listeners.values())))
+            click("#return-library")
+            check("document.querySelectorAll('.library-card').length === 2")
+            assert not release.is_set() and not shared.done()
+            wait(lambda: first not in main.documents)
+        finally:
+            release.set()
+            main.ollama_service.stream_translate = generate
+        assert "Synthetic translation." in shared.result(timeout=5).text
+        client.post(f"/api/document/{second}/release")
+    in_library(2)
+    open_book()
+    on_page("۲")
+    shows("Synthetic translation.")
+    click("#return-library")
+    in_library(2)
+    print("immediate return during a shared translation OK", flush=True)
 
 
 if __name__ == "__main__":
