@@ -47,6 +47,9 @@ class ChatRequest(BaseModel):
     context: Optional[str] = None
     model: Optional[str] = None  # None: DEFAULT_MODEL from backend/.env
 
+class WarmRequest(BaseModel):
+    model: Optional[str] = None  # None: DEFAULT_MODEL from backend/.env
+
 class PageRequest(BaseModel):
     document_id: str
     page_number: int

@@ -249,6 +249,18 @@ export async function getModels() {
   return data;
 }
 
+// Names of the models that are in memory now.
+export async function getLoadedModels(signal) {
+  const { data } = await API.get('/models/loaded', { signal });
+  return data.loaded;
+}
+
+// Loads the model into memory. No timeout here: the request may wait its turn in the
+// backend's queue, and the backend limits the load itself (GENERATE_TIMEOUT).
+export function warmModel(model, signal) {
+  return API.post('/models/warm', { model }, { signal, timeout: 0 });
+}
+
 export async function getLanguages() {
   const { data } = await API.get('/languages');
   return data.languages;

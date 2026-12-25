@@ -1,3 +1,4 @@
+import asyncio
 import httpx
 import json
 import re
@@ -85,6 +86,11 @@ STREAM_TIMEOUT = 240.0
 # `ollama ps` shows 100% GPU after changing it.
 NUM_CTX = 8192
 
+# How long Ollama keeps the model in GPU memory after the last call. Every call
+# sends it and starts the time again. Long enough to read a few pages that are
+# already translated; short enough to free the GPU after the user leaves.
+KEEP_ALIVE = "30m"
+
 MODELS_CACHE_SECONDS = 30.0
 # (time it was read, model names); None until the first read
 _models_cache: tuple[float, list[str]] | None = None
@@ -101,17 +107,25 @@ async def list_models(fresh: bool = False) -> list[str]:
     if not fresh and _models_cache and now - _models_cache[0] < MODELS_CACHE_SECONDS:
         return _models_cache[1]
 
+    models = await _model_names("/api/tags")
+    _models_cache = (now, models)
+    return models
+
+
+async def loaded_models() -> list[str]:
+    """Models that are in memory now. Never cached: Ollama unloads them by itself."""
+    return await _model_names("/api/ps")
+
+
+async def _model_names(path: str) -> list[str]:
     try:
         async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-            response = await client.get(f"{config.ollama_base_url()}/api/tags")
+            response = await client.get(config.ollama_base_url() + path)
             response.raise_for_status()
             data = response.json()
     except httpx.HTTPError as e:
         raise OllamaUnavailable(str(e)) from e
-
-    models = [m["name"] for m in data.get("models", [])]
-    _models_cache = (now, models)
-    return models
+    return [m["name"] for m in data.get("models", [])]
 
 
 async def _resolve_model(model: str | None) -> str:
@@ -225,13 +239,51 @@ def _is_valid_translation(original_text: str, translated_text: str, target_lang:
     return True
 
 
-async def _generate(payload: dict) -> dict:
-    async with model_queue.slot(), httpx.AsyncClient(
-        timeout=GENERATE_TIMEOUT, trust_env=False
-    ) as client:
+async def _post_generate(payload: dict) -> dict:
+    """One /api/generate call without a stream. The caller holds the model slot."""
+    async with httpx.AsyncClient(timeout=GENERATE_TIMEOUT, trust_env=False) as client:
         response = await client.post(f"{config.ollama_base_url()}/api/generate", json=payload)
         await _raise_for_ollama_error(response)
         return response.json()
+
+
+async def _generate(payload: dict) -> dict:
+    async with model_queue.slot():
+        return await _post_generate(payload)
+
+
+async def warm_up(model: str | None = None, disconnected=None) -> str:
+    """Load the model into memory, so the next translation does not wait for it.
+
+    A generate call without a prompt only loads the model. It sends the same
+    num_ctx as every other call: a model loaded with another context size is
+    loaded again. It waits behind the user's own work in the queue.
+
+    `disconnected` says whether the request was dropped (the user picked another
+    model or closed the book). Then the load is not started, or is cut off, so it
+    does not hold the only model slot: a large model can take over a minute.
+    """
+    model = await _resolve_model(model)
+    async with model_queue.slot(background=True):
+        if disconnected and await disconnected():
+            return model
+        load = asyncio.create_task(_post_generate({
+            "model": model,
+            "stream": False,
+            "keep_alive": KEEP_ALIVE,
+            "options": {"num_ctx": NUM_CTX},
+        }))
+        try:
+            while not load.done():
+                if disconnected and await disconnected():
+                    return model
+                await asyncio.wait({load}, timeout=.2)
+            load.result()  # raises what the load raised
+        finally:
+            # Closing the connection is what makes Ollama drop an unfinished load.
+            load.cancel()
+            await asyncio.gather(load, return_exceptions=True)
+    return model
 
 
 async def translate_text(
@@ -258,7 +310,7 @@ async def translate_text(
         "model": model,
         "prompt": prompt,
         "stream": False,
-        "keep_alive": "15m",
+        "keep_alive": KEEP_ALIVE,
         "options": {
             "num_ctx": NUM_CTX,
             "temperature": 0.25 if attempt == 1 else 0.4,
@@ -314,7 +366,7 @@ POLISHED TRANSLATION:"""
         "model": model,
         "prompt": prompt,
         "stream": False,
-        "keep_alive": "15m",
+        "keep_alive": KEEP_ALIVE,
         "options": generation_options(0.35),
     }
     if await _supports_thinking(model):
@@ -353,7 +405,7 @@ Instructions:
         "model": model,
         "prompt": prompt,
         "stream": False,
-        "keep_alive": "15m",
+        "keep_alive": KEEP_ALIVE,
         "options": {
             "num_ctx": NUM_CTX,
             "temperature": 0.6,
@@ -429,7 +481,7 @@ async def stream_translate(
         "model": model,
         "prompt": prompt,
         "stream": True,
-        "keep_alive": "15m",
+        "keep_alive": KEEP_ALIVE,
         "options": generation_options(),
     }
     if table_keys:

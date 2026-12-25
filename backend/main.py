@@ -23,7 +23,7 @@ from db.translations import SQLiteRepository
 from models.schemas import (
     TranslateRequest, RefineRequest, ChatRequest,
     TranslateResponse, ChatResponse, DocumentInfo, LibraryBook,
-    ParagraphRequest, VersionRequest, ReadingPosition,
+    ParagraphRequest, VersionRequest, ReadingPosition, WarmRequest,
 )
 from services import ollama_service, pdf_service, docx_service, epub_service
 from services.paragraph_index import ParagraphIndex
@@ -553,6 +553,20 @@ async def get_models():
     with ollama_errors("Model list"):
         models = await ollama_service.list_models()
     return {"models": models, "default": config.default_model()}
+
+
+@app.get("/api/models/loaded")
+async def get_loaded_models():
+    """مدل‌هایی که همین حالا در حافظه‌اند"""
+    with ollama_errors("Loaded models"):
+        return {"loaded": await ollama_service.loaded_models()}
+
+
+@app.post("/api/models/warm")
+async def warm_model(req: WarmRequest, request: Request):
+    """بارگذاری مدل در حافظه پیش از اولین ترجمه"""
+    with ollama_errors("Model load"):
+        return {"model": await ollama_service.warm_up(req.model, request.is_disconnected)}
 
 
 @app.get("/api/health")
