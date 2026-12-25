@@ -3,7 +3,7 @@ import json
 import fitz
 import pytest
 
-from pdf_fixtures import SHADE, draw_pdf, make_pdf, shaded_table
+from pdf_fixtures import SHADE, draw_pdf, make_pdf, shaded_table, tight_table
 from services.paragraph_prompt import select_context
 from services.progress import translation_progress
 from test_paragraphs import upload
@@ -510,3 +510,138 @@ def test_highlighted_code_is_not_a_table(client, tmp_path):
                 page.insert_text((x + 4, y + 15), word, fontsize=12, fontname="cour")
 
     assert all(row["block_kind"] != "table" for row in page_rows(client, tmp_path, draw))
+
+
+ITEMS = [[f"Item {r}{c}" for c in range(3)] for r in range(6)]
+
+
+@pytest.mark.parametrize("rules", [(), (0, 1, 2, 3, 4)])
+def test_white_rows_between_bands_stay_apart(client, tmp_path, rules):
+    row, = page_rows(client, tmp_path, lambda page: tight_table(page, ITEMS, shade={0, 5}, rules=rules))
+    assert row["cells"] == ITEMS and row["spans"] == {}
+
+
+@pytest.mark.parametrize("step", [16, 40])
+def test_white_rows_after_two_band_header(client, tmp_path, step):
+    def draw(page):
+        tight_table(page, ITEMS[:2], shade={0, 1})
+        tight_table(page, ITEMS[2:], step, top=132)
+        page.insert_text((50, 340), "The page goes on with a sentence that is not part of the table.", fontsize=10)
+
+    row, after = page_rows(client, tmp_path, draw)
+    assert row["cells"] == ITEMS
+    assert after["block_kind"] != "table"
+
+
+def test_white_rows_above_the_first_band(client, tmp_path):
+    row, = page_rows(client, tmp_path, lambda page: tight_table(page, ITEMS, shade={2, 4}, rules=(0,)))
+    assert row["cells"] == ITEMS
+
+
+def test_wrapped_white_rows_split_only_between_rows(client, tmp_path):
+    """Two white rows in a run: lines of one cell stay together, a sparse cell stays empty."""
+    def draw(page):
+        tight_table(page, [ITEMS[0]], 24, shade={0})
+        for y, texts in ((139, ("One", "first line", "short")), (151, ("", "second line", "")),
+                         (173, ("Two", "third line", "")), (185, ("more", "fourth line", ""))):
+            for x, text in zip((56, 206, 356), texts):
+                page.insert_text((x, y), text, fontsize=10)
+        tight_table(page, [ITEMS[5]], 24, shade={0}, top=196)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == [ITEMS[0], ["One", "first line\nsecond line", "short"],
+                            ["Two\nmore", "third line\nfourth line", ""], ITEMS[5]]
+
+
+def test_equal_wrapped_cells_stay_one_row(client, tmp_path):
+    body = [[["Name"], ["Old"], ["New"]], [["First", "label"], ["one", "two"], ["three", "four"]],
+            [["Last"], ["five"], ["six"]]]
+    row, = page_rows(client, tmp_path, lambda page: shaded_table(page, rows=body))
+    assert row["cells"][1] == ["First\nlabel", "one\ntwo", "three\nfour"]
+
+
+def test_tight_uncoloured_labels_stay_in_their_rows(client, tmp_path):
+    row, = page_rows(client, tmp_path, lambda page: tight_table(
+        page, ITEMS[:5], shade={0, 2, 4}, skip={(2, 0), (4, 0)}))
+    assert row["cells"] == ITEMS[:5] and row["spans"] == {}
+
+
+@pytest.mark.parametrize("marker", [False, True])
+def test_ruled_spans_survive_a_marker(client, tmp_path, marker):
+    def draw(page):
+        for y in (100, 130, 160, 190):
+            page.draw_line((50, y), (500, y))
+        for x, top in ((50, 100), (200, 100), (350, 130), (500, 100)):
+            page.draw_line((x, top), (x, 190))
+        page.insert_text((56, 118), "Name", fontsize=12)
+        page.insert_text((206, 118), "Results of both runs", fontsize=12)
+        for y, label in ((148, "One"), (178, "Two")):
+            for x, text in ((56, label), (206, "Low"), (356, "High")):
+                page.insert_text((x, y), text, fontsize=12)
+        if marker:
+            page.insert_text((356 + fitz.get_text_length("High", fontsize=12), 142), "7", fontsize=7)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["spans"] == {"r0c1": [1, 2], "r0c2": [0, 0]} and row["estimated_grid"] is False
+    assert [[cell or "" for cell in line] for line in row["cells"]] == [
+        ["Name", "Results of both runs", ""],
+        ["One", "Low", "High⁷" if marker else "High"], ["Two", "Low", "High"]]
+
+
+@pytest.mark.parametrize("height", [9.5, 12])
+def test_short_ruled_rows_are_a_table(client, tmp_path, height):
+    def draw(page):
+        xs = (50, 200, 350, 500)
+        for r in range(5):
+            y = 100 + height * r
+            for left, right in zip(xs, xs[1:]):
+                page.draw_rect((left, y, right, y + height), color=(0, 0, 0))
+            page.insert_text((56, y + height - 2.5), f"Row {r}", fontsize=7)
+        page.insert_text((206, 100 + height - 2.5), "Second", fontsize=7)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["block_kind"] == "table"
+    assert [[cell or "" for cell in line] for line in row["cells"]] == [
+        ["Row 0", "Second", ""], *([f"Row {r}", "", ""] for r in range(1, 5))]
+
+
+def test_marker_does_not_hide_a_removed_cell():
+    from services.table_translation import validate_cells, CellError
+    with pytest.raises(CellError):
+        validate_cells(json.dumps({"r0c0": "—"}), {"r0c0": "Totalᵃ"})
+    assert validate_cells(json.dumps({"r0c0": "جمع"}), {"r0c0": "Totalᵃ"}) == {"r0c0": "جمعᵃ"}
+
+
+def test_repair_keeps_a_lone_marker_out_of_the_request():
+    from services.table_translation import _repair_inputs
+    fragments, templates = _repair_inputs({"r0c0": "Score 90%ᵃ"})
+    assert fragments == {"r0c0s0": "Score"}
+    assert "".join(p if isinstance(p, str) else p[0] + "امتیاز" + p[2]
+                   for p in templates["r0c0"]) == "امتیاز 90%ᵃ"
+
+
+@pytest.mark.parametrize("rules", [(), (3,)])
+def test_inset_text_below_white_rows_is_not_a_row(client, tmp_path, rules):
+    def draw(page):
+        end = tight_table(page, ITEMS[:4], shade={0, 1}, rules=rules)
+        page.insert_text((60, end + 30), "See the notes below.", fontsize=10)
+
+    table, note = page_rows(client, tmp_path, draw)
+    assert table["cells"] == ITEMS[:4]
+    assert note["source"] == "See the notes below."
+
+
+def test_highlight_inside_the_last_white_cell_stays_in_the_table(client, tmp_path):
+    lines = ["first line", "second line", "marked code", "last line"]
+
+    def draw(page):
+        end = tight_table(page, ITEMS[:2], 24, shade={0, 1})
+        page.insert_text((56, end + 16), "Label", fontsize=10)
+        for left, right in ((206, 246), (246, 300)):  # Two highlighted words of one code line.
+            page.draw_rect((left, end + 36, right, end + 50), color=None, fill=SHADE)
+        for i, text in enumerate(lines):
+            page.insert_text((206, end + 16 + 15 * i), text, fontsize=10)
+        page.insert_text((356, end + 16), "Value", fontsize=10)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == [*ITEMS[:2], ["Label", "\n".join(lines), "Value"]]

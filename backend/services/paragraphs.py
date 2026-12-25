@@ -33,11 +33,16 @@ def has_letters(text):
     return any(ch.isalpha() for ch in text.translate(_NO_MARKERS))
 
 
+def has_words(value):
+    """Whether a cell holds more than quantities, units, symbols and note labels."""
+    return has_letters(QUANTITY.sub("", value.translate(_NO_MARKERS)))
+
+
 def text_cells(grid):
     """Keep empty cells, quantities and numeric units such as 7B local."""
     for r, row in enumerate(grid or ()):
         for c, value in enumerate(row):
-            if has_letters(QUANTITY.sub("", value.translate(_NO_MARKERS))):
+            if has_words(value):
                 yield f"r{r}c{c}", value
 
 

@@ -2,6 +2,7 @@
 Requires Chrome (or TEST_CHROME), like browser_memory. Fake model, synthetic PDF,
 temporary storage. Set SHOTS to a folder to save screenshots.
 """
+import asyncio
 import base64
 import json
 import os
@@ -11,16 +12,25 @@ import time
 
 import fitz
 
-from browser_memory import browser_tools, main, run
-from pdf_fixtures import draw_pdf, shaded_table
+from browser_memory import browser_tools, main, run, wait
+from pdf_fixtures import draw_pdf, make_pdf, shaded_table
 
 PROSE = "Small tools can still be useful to many people at work."
+NEXT = "The third page is translated before the reader opens it."
 targets = []
+slow = []  # While it holds an item, the model does not finish the third page.
+abandoned = []
 
 
 async def translate(text, *args, usage, table_keys=None, **kw):
     targets.append(text)
     usage.model = "qwen3:4b-instruct"
+    try:
+        while slow and text == NEXT:
+            await asyncio.sleep(.05)
+    except (asyncio.CancelledError, GeneratorExit):
+        abandoned.append(text)
+        raise
     if table_keys:
         yield json.dumps({key: "سلول " + value for key, value in json.loads(text).items()}, ensure_ascii=False)
     else:
@@ -49,13 +59,16 @@ def scenario(ws, url, path):
         if folder := os.environ.get("SHOTS"):
             Path(folder, name + ".png").write_bytes(base64.b64decode(send("Page.captureScreenshot")["data"]))
 
-    send("Page.navigate", url=url)
-    time.sleep(.35)
-    check("!!document.querySelector('input[type=file]')")
-    node = send("DOM.getDocument")["root"]["nodeId"]
-    target = send("DOM.querySelector", nodeId=node, selector="input[type=file]")["nodeId"]
-    send("DOM.setFileInputFiles", nodeId=target, files=[str(path)])
-    check("document.querySelectorAll('[data-pid]').length === 4")
+    def upload(file, count):
+        send("Page.navigate", url=url)
+        time.sleep(.35)
+        check("!!document.querySelector('input[type=file]')")
+        node = send("DOM.getDocument")["root"]["nodeId"]
+        target = send("DOM.querySelector", nodeId=node, selector="input[type=file]")["nodeId"]
+        send("DOM.setFileInputFiles", nodeId=target, files=[str(file)])
+        check(f"document.querySelectorAll('[data-pid]').length === {count}")
+
+    upload(path, 4)
     # A PDF opens beside its page image. The text view shows the extracted source.
     js(button("متن"))
     check("!!document.querySelector('.origin table')")
@@ -90,6 +103,28 @@ def scenario(ws, url, path):
     shot("image")
     assert len(targets) == 3
     print("same result beside the page image OK", flush=True)
+
+    upload(make_pdf(path.parent, [[(50, 100, PROSE)], [(50, 100, "* * *")], [(50, 100, NEXT)]], "divider.pdf"), 1)
+    targets.clear()
+    slow.append(1)
+    switch = "document.querySelector('[role=switch]')"
+    if js(switch + ".getAttribute('aria-checked')") != "true":
+        js(switch + ".click()")
+    time.sleep(.5)
+    assert not targets  # The first page is not translated yet, so nothing runs ahead of it.
+    js("document.querySelector('button[aria-label*=بعد]').click()")
+    check("document.getElementById('page-number').value === '۲' && document.body.innerText.includes('* * *')")
+    wait(lambda: targets == [NEXT])
+    js(switch + ".click()")  # The reader changes their mind while the model works.
+    wait(lambda: abandoned == [NEXT])
+    slow.clear()
+    # Background work never resumes what the reader stopped. The page button does.
+    js("document.querySelector('button[aria-label*=بعد]').click()")
+    check("document.getElementById('page-number').value === '۳' && document.body.innerText.includes('ادامهٔ صفحه')")
+    js(button("ادامهٔ صفحه"))
+    check("document.body.innerText.includes('ترجمهٔ آزمایشی.')")
+    assert targets == [NEXT] * 2, targets
+    print("next page prepared from a page without letters, stop frees the model OK", flush=True)
 
 
 if __name__ == "__main__":

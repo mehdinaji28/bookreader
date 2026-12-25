@@ -1,7 +1,7 @@
 import pytest
 
 from pdf_fixtures import draw_pdf, shaded_table
-from services.markers import restore_markers
+from services.markers import find_markers, restore_markers, without_trailing_marker
 from test_paragraph_api import rows
 from test_paragraphs import upload
 
@@ -104,6 +104,76 @@ def test_plain_numbers_stay(client, tmp_path):
     ("One and a half⁵ hours.", "حدود 1.5 ساعت.", "حدود 1.5 ساعت.⁵"),
     ("Use 25 m² or 10⁹ or x² here.", "اینجا یک میلیارد.", "اینجا یک میلیارد."),
     ("No marker.", "بدون شماره 26.", "بدون شماره 26."),
+    ("Use 26 cards.²⁶", "از 26 کارت [26]", "از 26 کارت²⁶"),
+    ("See [26] here.²⁶", "اینجا [26] را ببینید.", "اینجا [26] را ببینید.²⁶"),
 ])
 def test_restore_markers(source, text, expected):
     assert restore_markers(source, text) == expected
+
+
+@pytest.mark.parametrize("text", ["مهارت [a]", "مهارت^a", "مهارت ^a^", "مهارتᵃ"])
+@pytest.mark.parametrize("source", ["Skill is optionalᵃ", "This is a skillᵃ"])
+def test_letter_marker_written_plainly_is_raised(source, text):
+    assert restore_markers(source, text) == "مهارتᵃ"
+
+
+@pytest.mark.parametrize("source", [
+    "The gap is 10⁻⁹ m wide.", "It covers 25 mi² of land.", "Use 3 yd² of cloth.",
+    "A 6 in² tile.", "The rate is 4 s⁻¹ here."])
+def test_units_and_negative_powers_are_not_markers(source):
+    assert find_markers(source) == []
+    assert restore_markers(source, "ترجمه.") == "ترجمه."
+
+
+def test_marker_after_a_plain_word_in_is_kept():
+    assert find_markers("The place we live in².") == ["²"]
+
+
+def raised(page, x, y, parts):
+    """Write one line whose (text, True) parts are raised labels."""
+    for text, up in parts:
+        x = run(page, x, y - 5 if up else y, text, 7 if up else 12)
+    return x
+
+
+def test_second_marker_stays_outside_the_next_word(client, tmp_path):
+    def draw(page):
+        x = raised(page, 50, 100, [("Paper cards", 0), ("7", 1), (" and wall lists", 0)])
+        run(page, x + 4.5, 100, " were used by all of the groups.")
+        run(page, 50, 300, "Another sentence is written lower on the same page.")
+        run(page, x, 95, "8", 7)  # A link drawn after all of the text.
+
+    assert sources(client, tmp_path, draw)[0].split() == (
+        "Paper cards⁷ and wall lists⁸ were used by all of the groups.").split()
+
+
+@pytest.mark.parametrize("parts,expected", [
+    ([("It was found with the ", 0), ("14", 1), ("C method by them.", 0)],
+     "It was found with the ¹⁴C method by them."),
+    ([("a", 1), (" Mean of all runs. ", 0), ("b", 1), (" Only the first run.", 0)],
+     "ᵃ Mean of all runs. ᵇ Only the first run."),
+    ([("Paper cards", 0), ("7", 1), (" were used by all of them.", 0)],
+     "Paper cards⁷ were used by all of them."),
+])
+def test_label_of_the_next_word_keeps_its_space(client, tmp_path, parts, expected):
+    text, = sources(client, tmp_path, lambda page: raised(page, 50, 100, parts))
+    assert " ".join(text.split()) == expected
+
+
+@pytest.mark.parametrize("gap,expected", [(1.5, "⁷ ⁸"), (0, "⁷⁸")])
+@pytest.mark.parametrize("detached", [False, True])
+def test_adjacent_markers_stay_separate(client, tmp_path, gap, expected, detached):
+    def draw(page):
+        x = run(page, 50, 100, "Many small tools are still useful at work.")
+        end = run(page, x, 95, "7", 7)
+        if detached:
+            run(page, 50, 300, "Another sentence is written lower on the same page.")
+        run(page, end + gap, 95, "8", 7, "hebo")
+        run(page, 50, 118, "The next sentence starts on a line of its own.")
+
+    assert sources(client, tmp_path, draw)[0] == (
+        f"Many small tools are still useful at work.{expected}")
+
+
+def test_trailing_markers_are_ignored_together():
+    assert without_trailing_marker("Done.⁷ ⁸ ") == "Done."

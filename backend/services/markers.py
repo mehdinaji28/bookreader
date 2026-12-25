@@ -10,9 +10,9 @@ _PLAIN = {v: k for k, v in _SUPER.items()}
 _RUN = re.compile(f"[{SUPERSCRIPTS}]+")
 # q has no superscript letter in common fonts.
 LABEL = re.compile(r"\d{1,3}|[a-pr-z]")
-# 10⁹, x² and 25 m² are values, not references to a note.
+# 10⁹, x², 10⁻⁹ and 25 m² are values, not references to a note.
 _POWER = re.compile(r"(?:^|[\s(×*/=+−-])(?:\d{1,3}|[^\W\d_])$")
-_AREA = re.compile(r"(?:^|[\s\d/(])(?:[kcdmnµμ]?m|ft)$")
+_AREA = re.compile(r"(?:^|[\s\d/(])(?:[kcdmnµμ]?m|ft|mi|yd)$|\d\s*in$")
 
 
 def superscript(label):
@@ -20,14 +20,25 @@ def superscript(label):
 
 
 def without_trailing_marker(text):
-    return text.rstrip().rstrip(SUPERSCRIPTS).rstrip()
+    return re.sub(rf"[\s{SUPERSCRIPTS}]+$", "", text)
+
+
+def plain(text):
+    """The text with its markers written as ordinary characters."""
+    return text.translate(_PLAIN)
+
+
+def next_marker(text, gap, size):
+    """Separate two neighbouring labels, which would read as one larger number."""
+    return " " if text[-1:] and text[-1] in SUPERSCRIPTS and gap > .08 * size else ""
 
 
 def find_markers(text):
     result = []
     for match in _RUN.finditer(text):
         before = text[:match.start()]
-        if before and (_POWER.search(before) or (match[0] in "²³" and _AREA.search(before))):
+        if before and (before[-1] in "⁻⁺" or _POWER.search(before)
+                       or (match[0] in "²³" and _AREA.search(before))):
             continue
         result.append(match[0])
     return result
@@ -38,14 +49,26 @@ def _digits(label):
                    for d in label)
 
 
-def _plain_form(label):
-    """The label in brackets or carets, or digits stuck to the end of a word."""
+def _plain_forms(label):
+    """Ways a model writes a label without raising it, and what makes each one ambiguous."""
     number = _digits(label)
-    forms = rf"\s*(?:\[\s*{number}\s*\]|\^\s*{number}\s*\^?)"
+    noted = rf"\s*(?:\[\s*{number}\s*\]|\^\s*{number}(?!\w)\s*\^?)"
+    yield noted, noted
     if label.isdigit():
-        forms += (rf"|(?<=[^\W\d_]|[.!?؟،؛:»)”\"]){number}(?![\w%٪]|[.,٫٬]\d)"
-                  rf"|(?<=[.!?؟،؛:»)”\"])\s+{number}\s*$")
-    return re.compile(forms)
+        yield (rf"(?<=[^\W\d_]|[.!?؟،؛:»)”\"]){number}(?![\w%٪]|[.,٫٬]\d)"
+               rf"|(?<=[.!?؟،؛:»)”\"])\s+{number}\s*$"), rf"(?<!\d){number}(?!\d)"
+
+
+def _find_plain(label, text, source):
+    """The only place where the text can mean this label, or None."""
+    for form, ambiguous in _plain_forms(label):
+        if re.search(ambiguous, source):
+            continue
+        found = [m for m in re.finditer(form, text)
+                 if not re.search(r"\d[.,،٫٬:]$", text[:m.start()])]
+        if len(found) == 1:
+            return found[0]
+    return None
 
 
 def restore_markers(source, text, draft=None):
@@ -65,14 +88,11 @@ def restore_markers(source, text, draft=None):
         if not missing[marker]:
             continue
         missing[marker] -= 1
-        label = marker.translate(_PLAIN)
-        if not re.search(rf"(?<!\d){_digits(label)}(?!\d)", plain_source):
-            found = [m for m in _plain_form(label).finditer(text)
-                     if not re.search(r"\d[.,،٫٬:]$", text[:m.start()])]
-            if len(found) == 1:
-                text = text[:found[0].start()] + marker + text[found[0].end():]
-                continue
-        lost.append(marker)
+        found = _find_plain(plain(marker), text, plain_source)
+        if found:
+            text = text[:found.start()] + marker + text[found.end():]
+        else:
+            lost.append(marker)
     for marker in lost:
         text = text.rstrip()
         # Two adjacent markers would read as one larger number.

@@ -52,3 +52,18 @@ def draw_pdf(tmp_path, draw, name="drawn.pdf"):
         draw(doc.new_page(width=600, height=800))
         doc.save(path)
     return path
+
+
+def tight_table(page, rows, step=16, *, shade=(), skip=(), rules=(), top=100, size=10,
+                xs=(50, 200, 350, 500)):
+    """Draw one-line rows at a fixed step. `rules` lists rows with a line under them."""
+    for r, row in enumerate(rows):
+        y = top + step * r
+        for c, text in enumerate(row):
+            if r in shade and (r, c) not in skip:
+                page.draw_rect((xs[c], y, xs[c + 1], y + step), color=None, fill=SHADE)
+            if text:
+                page.insert_text((xs[c] + 6, y + step / 2 + 4), text, fontsize=size)
+        if r in rules:
+            page.draw_line((xs[0], y + step), (xs[-1], y + step))
+    return top + step * len(rows)

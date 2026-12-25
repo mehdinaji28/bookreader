@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 
 import fitz
 
-from .markers import LABEL, superscript
+from .markers import LABEL, next_marker, superscript
 
 Box = tuple[float, float, float, float]
 Source = tuple[int, int]  # 1-based page number, 0-based block index
@@ -94,8 +94,20 @@ class PDFPage:
         return "\n\n".join(b.clean_text for b in self.blocks if b.clean_text)
 
 
-def _line_text(spans, main):
-    """Join the runs of a line, writing small raised note labels as superscripts."""
+def _gap_before(chars, box):
+    """Blank distance left of a run. Its own box can contain the space around it."""
+    seen = [c["bbox"] for c in chars if not c["c"].isspace()]
+    inside = [b[0] for b in seen if box[0] - .5 <= (b[0] + b[2]) / 2 <= box[2] + .5
+              and abs(b[3] - box[3]) < 1]
+    before = [b[2] for b in seen if inside and (b[0] + b[2]) / 2 < min(inside)]
+    return min(inside) - max(before) if before else 0
+
+
+def _line_text(spans, main, characters):
+    """Join the runs of a line, writing small raised note labels as superscripts.
+
+    `characters` returns the visible positions, which only a line with a label needs.
+    """
     text = ""
     for i, span in enumerate(spans):
         part = span["text"]
@@ -110,7 +122,14 @@ def _line_text(spans, main):
                 and not following.startswith(("/", "⁄"))):
             mark = superscript(label)
             if text.strip():
-                text = text.rstrip() + mark + part[len(part.rstrip()):]
+                gap = _gap_before(characters(), span["bbox"])
+                # After a real space the label belongs to the next word, as in the ¹⁴C.
+                before = text.rstrip()
+                if gap > .2 * size:
+                    before += " "
+                else:
+                    before += next_marker(before, gap, size)
+                text = before + mark + part[len(part.rstrip()):]
             else:
                 text += mark + ("" if following and not following[0].isalnum() else " ")
         else:
@@ -124,12 +143,19 @@ def extract(page: fitz.Page) -> PDFPage:
     data = text_page.extractDICT()
     number = page.number + 1
     blocks = []
-    for block in data["blocks"]:
+    raw = []
+
+    def characters(b, r):
+        if not raw:
+            raw.extend(text_page.extractRAWDICT()["blocks"])
+        return [c for span in raw[b]["lines"][r]["spans"] for c in span["chars"]]
+
+    for b, block in enumerate(data["blocks"]):
         lines = []
-        for row in block.get("lines", []):
+        for r, row in enumerate(block.get("lines", [])):
             spans = row["spans"]
             font = max(spans, key=lambda s: len(s["text"].strip()))
-            text = _line_text(spans, font)
+            text = _line_text(spans, font, lambda: characters(b, r))
             if not text.strip():
                 continue
             lines.append(PDFLine(

@@ -3,8 +3,7 @@ from dataclasses import replace
 
 import fitz
 
-from .markers import LABEL, superscript
-from .paragraphs import SUPERSCRIPTS
+from .markers import LABEL, next_marker, superscript
 from .pdf_structure import PDFBlock
 
 SMALLER = .9  # A label is clearly smaller than the text it refers from.
@@ -34,36 +33,43 @@ def _place(label, host):
     return None
 
 
-def _letters_before(label, host, rows):
-    """Count the visible characters left of a label that sits in a gap of the line."""
+def _position(label, host, rows):
+    """Where a label sits in a gap of the line: (index, distance, end).
+
+    The index counts visible characters. The label follows the character before it, or
+    opens the next word when it is clearly closer to that word, as in the ¹⁴C.
+    """
     chars = rows.get(host.bbox)
     if not chars:
         return None
     slack = .3 * host.font_size
     left = [c for c in chars if (c["bbox"][0] + c["bbox"][2]) / 2 < label.bbox[0]]
     right = [c for c in chars if (c["bbox"][0] + c["bbox"][2]) / 2 >= label.bbox[0]]
-    if (not left or not right or max(c["bbox"][2] for c in left) > label.bbox[0] + slack
-            or min(c["bbox"][0] for c in right) < label.bbox[2] - slack):
+    if not left or not right:
         return None
-    return len(left)
+    before = label.bbox[0] - max(c["bbox"][2] for c in left)
+    after = min(c["bbox"][0] for c in right) - label.bbox[2]
+    if before < -slack or after < -slack:
+        return None
+    opens = before > .2 * host.font_size and after < before
+    return len(left), opens, before, label.bbox[0], label.bbox[2]
 
 
-def _insert(text, count, mark):
-    """Put a mark after the given number of visible characters, ignoring earlier marks."""
-    end = 0
-    for i, ch in enumerate(text):
-        if ch.isspace():
-            continue
-        if ch in SUPERSCRIPTS:
-            if count == 0:
-                end = i + 1
-            continue
-        if count == 0:
-            break
-        count -= 1
-        end = i + 1
-    rest = text[end:]
-    return text[:end] + mark + (rest if rest[:1].isspace() or not rest[:1].isalnum() else " " + rest)
+def _insert(text, places, size):
+    """Put labels into the original text of a line, from their (position, mark) pairs."""
+    visible = [i for i, ch in enumerate(text) if not ch.isspace()]
+    result, done, right = "", 0, None
+    for i, ((count, opens, before, x0, x1), mark) in enumerate(places):
+        at = visible[count] if opens else visible[count - 1] + 1
+        if at != done:
+            right = None
+        result += text[done:at]
+        result += next_marker(result, before if right is None else x0 - right, size) + mark
+        done, right = at, x1
+        last = i + 1 == len(places) or places[i + 1][0][0] != count
+        if last and not opens and text[at:at + 1].isalnum():
+            result += " "
+    return result + text[done:]
 
 
 def _raw_rows(source):
@@ -82,6 +88,7 @@ def attach_markers(source, page):
         return
     changed = {id(line): line for line in lines}  # original identity -> current line, or None
     original = {id(line): line for line in lines}
+    inside, head, tail = {}, {}, {}  # labels by the identity of their line
     rows = None
     # Left to right, so that a second label can follow the first one.
     for label in sorted(labels, key=lambda line: line.bbox[0]):
@@ -94,18 +101,25 @@ def attach_markers(source, page):
         mark = superscript(label.text.strip())
         x0, y0, x1, y1 = host.bbox
         if side == 0:
-            changed[key] = replace(host, text=host.text.rstrip() + mark,
-                                   bbox=(x0, y0, max(x1, label.bbox[2]), y1))
+            # The box of a line can end with a space, so only a real gap is positive.
+            gap = label.bbox[0] - x1
+            tail[key] = tail.get(key, "") + next_marker(host.text.rstrip(), gap, host.font_size) + mark
         elif side == 1:
             if rows is None:
                 rows = _raw_rows(source)
-            count = _letters_before(label, original[key], rows)
-            if count is None:
+            position = _position(label, original[key], rows)
+            if position is None:
                 continue
-            changed[key] = replace(host, text=_insert(host.text, count, mark))
+            inside.setdefault(key, []).append((position, mark))
         else:
-            changed[key] = replace(host, text=f"{mark} {host.text.lstrip()}",
-                                   bbox=(min(x0, label.bbox[0]), y0, x1, y1))
+            head[key] = mark + " "
+        text = _insert(original[key].text, inside.get(key, ()), host.font_size)
+        if key in head:
+            text = head[key] + text.lstrip()
+        if key in tail:
+            text = text.rstrip() + tail[key]
+        changed[key] = replace(host, text=text,
+                               bbox=(min(x0, label.bbox[0]), y0, max(x1, label.bbox[2]), y1))
         changed[id(label)] = None
     blocks = []
     for block in page.blocks:

@@ -4,7 +4,7 @@ import re
 
 from . import ollama_service as ollama
 from .markers import restore_markers
-from .paragraphs import QUANTITY, text_cells
+from .paragraphs import QUANTITY, has_letters, has_words, text_cells
 from .translation_repository import Version
 
 
@@ -48,11 +48,10 @@ def validate_cells(raw, source):
         if not isinstance(value, str) or not value.strip():
             errors.append((key, "پاسخ سلول خالی، تکراری یا نامعتبر است"))
             continue
-        value = restore_markers(original, value)
-        if (any(c.isalpha() for c in QUANTITY.sub("", original))
-                and not any(c.isalpha() for c in QUANTITY.sub("", value))):
+        if has_words(original) and not has_words(value):
             errors.append((key, "مدل متن سلول را حذف کرد"))
             continue
+        value = restore_markers(original, value)
         numbers = QUANTITY.findall(original)
         if list(map(_normalize, numbers)) != list(map(_normalize, QUANTITY.findall(value))):
             errors.append((key, "مدل مقدار عددی یا واحد سلول را تغییر داد"))
@@ -74,7 +73,7 @@ def _repair_inputs(source):
         parts = re.split(f"({QUANTITY.pattern})", value)
         for i in range(0, len(parts), 2):
             part = parts[i]
-            if not any(ch.isalpha() for ch in part):
+            if not has_letters(part):
                 continue
             name = key if len(parts) == 1 else f"{key}s{i // 2}"
             fragments[name] = part.strip()
