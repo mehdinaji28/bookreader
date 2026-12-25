@@ -10,10 +10,12 @@ from pathlib import Path
 import tempfile
 import time
 
+from docx import Document
 import fitz
 
 from browser_memory import browser_tools, main, run, wait
 from pdf_fixtures import draw_pdf, make_pdf, shaded_table
+from services.translation_repository import TranslationKey, Version
 
 PROSE = "Small tools can still be useful to many people at work."
 NEXT = "The third page is translated before the reader opens it."
@@ -125,6 +127,45 @@ def scenario(ws, url, path):
     check("document.body.innerText.includes('ترجمهٔ آزمایشی.')")
     assert targets == [NEXT] * 2, targets
     print("next page prepared from a page without letters, stop frees the model OK", flush=True)
+
+    # Text without letters: the reader's own edit stays visible, an old automatic translation does not.
+    book = Document()
+    for text in ("The first paragraph has words.", "26", "27"):
+        book.add_paragraph(text)
+    book.save(path.parent / "numbers.docx")
+    upload(path.parent / "numbers.docx", 3)
+    doc = next(d for d in main.documents.values() if d["paragraph_index"].page(1)[1].text == "26")
+    _, edited, repeated = doc["paragraph_index"].page(1)
+    for paragraph, version in ((edited, Version("۲۶", "edited")), (repeated, Version("متن تکراری.", "raw"))):
+        doc["translations"].save(TranslationKey.for_paragraph(paragraph, "fa"), version, expected=0)
+    targets.clear()
+    upload(path.parent / "numbers.docx", 3)
+    row = "document.querySelectorAll('[data-pid]')[{}].querySelector('.destination').innerText"
+    check(row.format(1) + ".includes('۲۶')")
+    assert js(row.format(2) + ".trim()") == "27", ascii(js(row.format(2)))
+    assert "از ۱ بخش" in js("document.querySelector('[role=status]:has(progress)').innerText")
+    names = "Array.from(document.querySelectorAll('[data-pid]')[1].querySelectorAll('button')).map(b => b.innerText.trim())"
+    assert js(names) == ["ویرایش", ""], ascii(js(names))  # Nothing here can ask the model.
+    js("document.querySelectorAll('[data-pid]')[1].click()")
+    js(button("ترجمهٔ صفحه"))
+    check("document.body.innerText.includes('ترجمه کامل شد')")
+    assert targets == ["The first paragraph has words."], targets
+    assert "۲۶" in js(row.format(1))
+    js("navigator.clipboard.writeText = async text => { window.copied = text; }")
+    js(button("کپی صفحه"))
+    check("window.copied === 'ترجمهٔ آزمایشی.\\n\\n۲۶\\n\\n27'")
+
+    js("document.querySelectorAll('[data-pid]')[1].querySelector('button').click()")
+    box = "document.querySelector('textarea[aria-label=\"ویرایش ترجمه\"]')"
+    check("!!" + box)
+    js("Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(" + box + ", 'بیست و شش');"
+       + box + ".dispatchEvent(new Event('input', {bubbles: true}))")
+    js(button("ذخیرهٔ ویرایش"))
+    check(row.format(1) + ".includes('بیست و شش')")
+    js(button("برگرداندن"))
+    check(row.format(1) + ".includes('۲۶')")
+    assert len(targets) == 1, targets
+    print("saved edit of a number stays visible, editable and away from the model OK", flush=True)
 
 
 if __name__ == "__main__":

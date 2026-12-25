@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { changeVersion, getParagraphs, streamParagraphs, stopParagraphJob, errorMessage } from '../services/api';
 
 export const translatable = row => row.translatable === true;
+// Text without letters is never sent to the model, but the reader's own edit of it is shown.
+export const readable = row => translatable(row) || row.kind === 'edited';
 
 // One instance per open document and language. Page changes keep the active stream.
 export default function useParagraphs({ docId, language, page, totalPages, model, paused, preload }) {

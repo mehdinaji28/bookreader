@@ -55,6 +55,15 @@ def _spans(table, xs, ys):
     return spans
 
 
+def _is_backdrop(box, row):
+    """Whether a box is painted behind two or more touching cells that fill its width."""
+    x, count = box.x0, 0
+    for cell in sorted(row, key=lambda b: (b.x0, b.x1)):
+        if cell.width < box.width - EDGE and abs(cell.x0 - x) <= EDGE:
+            x, count = cell.x1, count + 1
+    return count >= 2 and abs(x - box.x1) <= EDGE
+
+
 def _fill_bands(drawings, page):
     """Runs of touching coloured cells that share a top and a bottom edge."""
     area = fitz.Rect(0, 0, page.width, page.height)
@@ -74,6 +83,7 @@ def _fill_bands(drawings, page):
             rows.append([box])
     bands = []
     for row in rows:
+        row = [box for box in row if not _is_backdrop(box, row)]
         run = []
         for box in sorted(row, key=lambda b: (b.x0, b.x1)):
             if run and abs(box.x0 - run[-1].x0) <= EDGE and abs(box.x1 - run[-1].x1) <= EDGE:
@@ -553,6 +563,42 @@ def _ruled(source, drawings, lines):
         yield members, bounds, grid, _spans(table, xs, ys) if exact else {}, not exact
 
 
+def _filled(grid, spans):
+    """How many cells of each row hold text, counting a merged cell in all of its rows."""
+    counts = [sum(bool((value or "").strip()) for value in row) for row in grid]
+    for key, (height, _) in spans.items():
+        r = int(key[1:key.index("c")])
+        for i in range(r + 1, r + height):
+            counts[i] += 1
+    return counts
+
+
+def _prefer_ruled(shaded, ruled):
+    """The extractor's reading of a coloured table, when it is complete and shows more.
+
+    It reads character by character and knows merged cells, but it takes one coloured box
+    behind several rows for one row. So it must not lose a row or a column. Only beside a
+    cell merged over rows its row count wins: the text of that cell misleads the colours.
+    """
+    members, _, grid, spans, _ = shaded
+    lines = {id(line) for line in members}
+    counts = _filled(grid, spans)
+    for candidate in ruled:
+        theirs, _, cells, merged, estimated = candidate
+        if estimated or len(cells[0]) != len(grid[0]) or {id(line) for line in theirs} != lines:
+            continue
+        found = _filled(cells, merged)
+        tall = any(height > 1 for height, _ in merged.values())
+        if (not tall and sum(n >= 2 for n in found) < sum(n >= 2 for n in counts)
+                or sum(n == 1 for n in found) > sum(n == 1 for n in counts)):
+            continue
+        same = [["".join(plain(value or "").split()) for value in row] for row in cells] == [
+            ["".join(plain(value or "").split()) for value in row] for row in grid]
+        if not same or (merged and not spans):
+            return candidate
+    return shaded
+
+
 def _wrap(lines, xs, size):
     """Line spacing inside a cell. Lines further apart than this belong to rows."""
     return min(min(_steps(lines, xs, size), default=1.2 * size), 1.7 * size)
@@ -667,15 +713,21 @@ def group_tables(source, page):
             owners[id(line)] = len(tables)
         tables.append(table)
 
+    drawings, ruled = [], []
+    # Malformed vector paths must not prevent reading the rest of a page.
     try:
         drawings = source.get_drawings() if lines else []
-        for candidate in _shaded(drawings, page, lines):
-            register(*candidate)
         for candidate in _ruled(source, drawings, lines):
-            register(*candidate)
+            ruled.append(candidate)
     except Exception:
-        # Malformed vector paths must not prevent reading the rest of a page.
         logging.getLogger(__name__).warning("Grid detection failed on page %s", page.page_number)
+    try:
+        for candidate in _shaded(drawings, page, lines):
+            register(*_prefer_ruled(candidate, ruled))
+    except Exception:
+        logging.getLogger(__name__).warning("Colour detection failed on page %s", page.page_number)
+    for candidate in ruled:
+        register(*candidate)
     for candidate in _borderless(line for line in lines if id(line) not in owners):
         register(*candidate)
     if not owners:

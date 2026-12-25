@@ -783,6 +783,69 @@ def test_label_only_row_below_a_tall_header(client, tmp_path):
     assert row["cells"] == body
 
 
+def test_narrow_number_columns_stay_apart(client, tmp_path):
+    body = [["Name", "2019", "2020", "2021"], ["Alpha", "1234", "2345", "3456"], ["Beta", "1111", "2222", "3333"]]
+    xs = (50, 110, 137, 164, 191)
+
+    def draw(page):
+        for r, row in enumerate(body):
+            y = 100 + 18 * r
+            for c, text in enumerate(row):
+                page.draw_rect((xs[c], y, xs[c + 1], y + 18), color=None, fill=SHADE)
+                x = xs[c + 1] - 2 - fitz.get_text_length(text, fontsize=10) if c else xs[0] + 6
+                page.insert_text((x, y + 13), text, fontsize=10)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == body and row["estimated_grid"] is False
+
+
+def test_row_box_behind_cell_boxes(client, tmp_path):
+    body = [["Name", "Old", "New"], ["Alpha", "one", "two"], ["Beta", "three", "four"],
+            ["Gamma", "five", "six"], ["Total", "seven", "eight"]]
+
+    def draw(page):
+        for r in (0, 2, 4):
+            page.draw_rect((50, 100 + 20 * r, 500, 120 + 20 * r), color=None, fill=SHADE)
+        tight_table(page, body, 20, shade={0, 2, 4})
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == body and row["spans"] == {}
+
+
+def test_merged_cell_in_a_coloured_table(client, tmp_path):
+    body = [["Kind", "Name", "Colour"], ["", "Apple", "Red"], ["", "Pear", "Green"],
+            ["Leaf", "Mint", "Dark"], ["Root", "Beet", "Purple"]]
+
+    def draw(page):
+        page.draw_rect((50, 120, 200, 160), color=None, fill=SHADE)
+        tight_table(page, body, 20, shade=range(5), skip={(1, 0), (2, 0)})
+        page.insert_text((56, 144), "Fruit", fontsize=10)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["spans"] == {"r1c0": [2, 1], "r2c0": [0, 0]}
+    assert [[cell or "" for cell in line] for line in row["cells"]] == [
+        body[0], ["Fruit", "Apple", "Red"], *body[2:]]
+
+
+def test_merged_cell_beside_wrapped_cells(client, tmp_path):
+    def draw(page):
+        edges = (100, 120, 152, 184)
+        for top, bottom in zip(edges, edges[1:]):
+            for left, right in ((200, 350), (350, 500)):
+                page.draw_rect((left, top, right, bottom), color=None, fill=SHADE)
+        for top, bottom in ((100, 120), (120, 184)):
+            page.draw_rect((50, top, 200, bottom), color=None, fill=SHADE)
+        for x, y, text in ((56, 114, "Kind"), (206, 114, "Name"), (356, 114, "Use"), (56, 156, "Fruit"),
+                           (206, 133, "Apple"), (206, 145, "small"), (356, 133, "Cakes"), (356, 145, "pies"),
+                           (206, 165, "Pear"), (206, 177, "sweet"), (356, 165, "Juice"), (356, 177, "jam")):
+            page.insert_text((x, y), text, fontsize=10)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["spans"] == {"r1c0": [2, 1], "r2c0": [0, 0]}
+    assert [[cell or "" for cell in line] for line in row["cells"]] == [
+        ["Kind", "Name", "Use"], ["Fruit", "Apple\nsmall", "Cakes\npies"], ["", "Pear\nsweet", "Juice\njam"]]
+
+
 def test_random_shaded_tables(tmp_path):
     """Many combinations of colours, spacing and wrapped cells, each with a known answer."""
     from services import pdf_structure, pdf_tables
