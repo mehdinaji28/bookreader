@@ -46,16 +46,35 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
   const { docId } = props;
   const translationDir = ['fa', 'ar'].includes(language) ? 'rtl' : 'ltr';
 
+  // Serialize writes so a slow previous page cannot overwrite the final selection.
+  const pending = useRef(Promise.resolve());
+  const timer = useRef(null);
+  const enqueuePosition = (id, number, paragraph) => {
+    pending.current = pending.current.catch(() => {}).then(() => recordPosition(id, number, paragraph));
+    return pending.current;
+  };
   useEffect(() => {
     if (!ready || loading || !pageData) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => recordPosition(docId, page, selected, controller.signal).catch(err => {
-      if (!controller.signal.aborted) setNotice({ page, message: errorMessage(err) });
-    }), image && selected ? 180 : 0);
-    return () => { clearTimeout(timer); controller.abort(); };
+    let current = true;
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      enqueuePosition(docId, page, selected).catch(err => {
+        if (current) setNotice({ page, message: errorMessage(err) });
+      });
+    }, image && selected ? 180 : 0);
+    return () => { current = false; clearTimeout(timer.current); };
   }, [docId, page, pageData, ready, loading, selected, image]);
 
   useImperativeHandle(ref, () => ({
+    flushPosition: () => {
+      if (!ready || loading || !pageData) return pending.current;
+      if (timer.current === null) {
+        return pending.current.catch(() => enqueuePosition(docId, page, selected));
+      }
+      clearTimeout(timer.current);
+      timer.current = null;
+      return enqueuePosition(docId, page, selected);
+    },
     stop,
     translate: () => { if (!disabled && !complete) translate(); },
   }));

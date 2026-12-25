@@ -1,0 +1,66 @@
+.library { --shelf-wash: #e6f0ea; }
+.dark .library { --shelf-wash: #213d37; }
+.library-inner {
+  width: min(92%, 1020px);
+  margin: 28px auto;
+  line-height: 1.75;
+}
+.library button {
+  font-size: 14px;
+  padding: 6px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--field);
+}
+.library button:hover:enabled { background: var(--shelf-wash); color: var(--accent); }
+.library button.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+.library button.primary:hover:enabled { background: var(--accent-strong); color: var(--on-accent); }
+.library button.library-delete { border-color: transparent; color: var(--ink-2); padding: 7px; }
+.library button.library-delete:hover:enabled { color: var(--danger-strong); }
+.library-stack, .library-notice, .library-card.featured {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+}
+.library-notice { text-align: center; padding: 56px 12px; overflow-wrap: anywhere; }
+.library-card { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; padding: 16px 22px; }
+.library-card + .library-card { border-top: 1px solid var(--line); }
+.library-card.featured {
+  padding: 24px 30px;
+  gap: 26px;
+  background: linear-gradient(110deg, var(--shelf-wash), var(--surface) 65%);
+}
+.library-info { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+.library-info strong { font-size: 17px; }
+.featured strong { display: block; font-size: 24px; margin: 4px 0; }
+.library-progress { width: min(260px,100%); font-size: 13px; }
+.library-cover {
+  flex: none;
+  width: 48px;
+  aspect-ratio: .71;
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: #fff7d9;
+  border-radius: 4px 8px 8px 4px;
+  box-shadow: inset 4px 0 #0002, inset 6px 0 #fff2, 0 3px 4px #0002;
+  font: 20px Literata, Vazirmatn, serif;
+}
+.library-cover::before, .library-cover::after {
+  content: "";
+  position: absolute;
+  border: 1px solid #fff7;
+  inset: 10% 12%;
+}
+.library-cover::after {
+  inset: 58% -35% -50%;
+  border-radius: 50%;
+  box-shadow: 0 6px 0 #fff3, 0 12px 0 #fff2, 0 18px 0 #fff3;
+}
+.featured .library-cover { width: 109px; font-size: 39px; transform: rotate(3deg); }
+@media (max-width: 800px) {
+  .library-card.featured, .library-card { gap: 12px; padding: 15px; }
+  .featured .library-cover { width: 72px; }
+  .library-info { flex-basis: 54%; }
+  .library-progress { width: 100%; }
+}

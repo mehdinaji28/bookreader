@@ -1,5 +1,6 @@
 """Persist extraction incrementally. Never infer identity from text alone."""
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
@@ -15,7 +16,7 @@ class DocumentStore:
     structure_id: int
 
     @classmethod
-    def register(cls, db, doc_id, fingerprint, filename, ext, version, total):
+    def register(cls, db, doc_id, fingerprint, filename, ext, version, total, *, existing=False):
         with db.session(write=True) as session:
             book = session.scalar(select(Book).filter_by(fingerprint=fingerprint))
             if not book:
@@ -23,8 +24,8 @@ class DocumentStore:
                 session.add(book)
                 session.flush()
             else:
-                book.opened_at = func.current_timestamp()
                 book.name = filename
+            book.opened_at = datetime.now(timezone.utc).replace(tzinfo=None)
             structure = session.scalar(select(Structure).filter_by(
                 book_id=book.id, structure_version=version))
             if not structure:
@@ -33,7 +34,12 @@ class DocumentStore:
                 session.flush()
             elif structure.total_pages != total:
                 raise ValueError("تعداد صفحه‌ها با نسخهٔ ساختار سازگار نیست.")
-            session.add(Upload(doc_id=doc_id, extension=ext, book_id=book.id))
+            if existing:
+                copy = session.get(Upload, doc_id)
+                if not copy or copy.book_id != book.id or copy.extension != ext:
+                    raise ValueError("کپی کتاب تغییر کرده است.")
+            else:
+                session.add(Upload(doc_id=doc_id, extension=ext, book_id=book.id))
             store = cls(db, book.id, structure.id)
             # A failed position read must roll back this upload and any book updates.
             return store, store._position(session, fingerprint, summary=True)

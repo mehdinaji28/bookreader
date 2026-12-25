@@ -3,7 +3,7 @@ import { FiColumns, FiHelpCircle, FiMessageSquare } from 'react-icons/fi';
 import AppHeader from './components/AppHeader';
 import SideNav from './components/SideNav';
 import { fileProblem } from './lib/fileProblem';
-import Welcome from './components/Welcome';
+import Library from './components/Library';
 import ParagraphReader from './components/ParagraphReader';
 import PagePill from './components/PagePill';
 import TextSettings from './components/TextSettings';
@@ -16,6 +16,7 @@ import ConfirmDialog from './components/ConfirmDialog';
 import { useStoredState } from './lib/ui';
 import {
   uploadFile,
+  openBook,
   releaseDocument,
   deleteDocument,
   getPageContent,
@@ -66,6 +67,9 @@ export default function App() {
   const [pageAttempt, setPageAttempt] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [missing, setMissing] = useState(null);
+  const [refresh, setRefresh] = useState(0);
+  const recovery = useRef(null);
   const fileInputRef = useRef(null);
 
   const reader = useRef(null);
@@ -171,8 +175,14 @@ export default function App() {
     return () => window.removeEventListener('pagehide', release);
   }, [docId]);
 
-  const handleFileSelect = async (file) => {
-    const problem = fileProblem(file);
+  const pickFile = (book = null) => {
+    recovery.current = book;
+    fileInputRef.current?.click();
+  };
+
+  const enterBook = async (file, book) => {
+    if (uploading) return;
+    const problem = file && fileProblem(file);
     if (problem) {
       setError(problem);
       return;
@@ -180,10 +190,12 @@ export default function App() {
     try {
       setUploading(true);
       setError('');
-      const info = await uploadFile(file);
+      if (docId) await reader.current?.flushPosition();
+      const info = file ? await uploadFile(file, book?.document_id) : await openBook(book.document_id);
       if (docId) releaseDocument(docId);
+      setMissing(null);
       setDocId(info.document_id);
-      setDocInfo(info);
+      setDocInfo({ ...info, deleteId: book?.document_id ?? info.document_id });
       setPageError('');
       setPageLoading(true);
       setPageData(null);
@@ -192,34 +204,54 @@ export default function App() {
       setSourceView('image');
       if (info.file_type === 'pdf') setReadingMode('side');
     } catch (err) {
-      setError('خطا در بارگذاری فایل: ' + errorMessage(err));
+      if (err.response?.status === 410) setMissing(book);
+      else setError(errorMessage(err));
+      if (err.response?.status === 404) setRefresh(n => n + 1);
     } finally {
       setUploading(false);
     }
   };
 
-  // Delete the open document from the server (file and record), after the dialog
-  const handleDeleteDocument = async () => {
-    setConfirmDelete(false);
-    if (!docId) return;
-    try {
-      await deleteDocument(docId);
-    } catch (err) {
-      setError('خطا در حذف سند: ' + errorMessage(err));
-      return;
-    }
-    closeDocument();
-  };
-
-  // Back to the empty state. Only after the delete worked, so a partial failure
-  // must leave the retry action available.
   const closeDocument = () => {
     setDocId(null);
     setDocInfo(null);
     setPageData(null);
-    setPageLoading(false); // a page that was still loading will be ignored
+    setPageLoading(false);
     setCurrentPage(1);
+    setError('');
+    setMissing(null);
     resetConversation();
+  };
+
+  const returnToLibrary = async () => {
+    if (uploading) return;
+    setUploading(true);
+    try {
+      await reader.current?.flushPosition();
+      await releaseDocument(docId);
+      closeDocument();
+    } catch (err) {
+      if (err.response?.status === 404) closeDocument();
+      setError(errorMessage(err));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDeleteDocument = async () => {
+    const book = confirmDelete;
+    setConfirmDelete(false);
+    setUploading(true);
+    try {
+      await deleteDocument(book.deleteId ?? book.document_id);
+      closeDocument();
+      setRefresh(n => n + 1);
+    } catch (err) {
+      if (err.response?.status === 404) setRefresh(n => n + 1);
+      setError('خطا در حذف سند: ' + errorMessage(err));
+    } finally {
+      setUploading(false);
+    }
   };
 
   const handlePageChange = (page) => {
@@ -290,7 +322,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!docId || confirmDelete || shortcuts) return;
+    if (!docId || uploading || confirmDelete || shortcuts) return;
     const onKey = (event) => {
       if (document.querySelector('[role="alertdialog"]')) return;
       if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey) return;
@@ -326,12 +358,13 @@ export default function App() {
       className="h-dvh flex flex-col bg-page text-ink font-sans select-none"
       style={textSettingsStyle(textSettings)}
     >
-      <div inert={Boolean(docId && narrow && chatOpen)}>
+      <div inert={uploading || Boolean(docId && narrow && chatOpen)}>
         <AppHeader
           docInfo={docInfo}
           currentPage={currentPage}
-          onOpenNew={() => fileInputRef.current?.click()}
-          onDelete={() => setConfirmDelete(true)}
+          onLibrary={returnToLibrary}
+          onOpenNew={() => pickFile()}
+          onDelete={() => setConfirmDelete(docInfo)}
           languages={languages}
           targetLang={targetLang}
           onLangChange={(lang) => {
@@ -355,13 +388,14 @@ export default function App() {
         tabIndex={-1}
         aria-hidden="true"
         onChange={(e) => {
-          if (e.target.files?.[0]) handleFileSelect(e.target.files[0]);
+          if (e.target.files?.[0]) enterBook(e.target.files[0], recovery.current);
+          recovery.current = null;
           e.target.value = '';
         }}
       />
 
       {docInfo ? (
-        <div className="flex-1 flex min-h-0">
+        <div inert={uploading} className="flex-1 flex min-h-0">
           <SideNav current="reading" />
 
           <main inert={narrow && chatOpen} className="@container flex-1 min-w-0 flex flex-col gap-2.5 px-5 max-sm:px-3 py-3 overflow-auto select-text">
@@ -453,18 +487,15 @@ export default function App() {
           />
         </div>
       ) : (
-        <Welcome
-          onFile={handleFileSelect}
-          uploading={uploading}
-          modelName={selectedModel}
-          modelStatus={modelStatus}
-          targetName={languages[targetLang]?.name || targetLang}
-        />
+        <Library language={targetLang} languageName={languages[targetLang]?.name?.split(' (')[0] || targetLang}
+          refresh={refresh} busy={uploading} missing={missing}
+          onPick={pickFile} onFile={file => enterBook(file)} onOpen={book => enterBook(null, book)}
+          onDelete={setConfirmDelete} />
       )}
 
       <ConfirmDialog
-        open={confirmDelete}
-        title={`«${docInfo?.filename ?? ''}» حذف شود؟`}
+        open={Boolean(confirmDelete)}
+        title={`«${confirmDelete?.filename ?? ''}» حذف شود؟`}
         body="همهٔ کپی‌های ثبت‌شدهٔ این کتاب در برنامه، متن، ترجمه‌ها و ویرایش‌های همهٔ زبان‌ها، پیش‌نویس‌ها و پیشرفت مطالعه حذف می‌شوند. فایل اصلی شما حفظ می‌شود. این کار برگشت‌پذیر نیست."
         confirmLabel="حذف کن"
         onConfirm={handleDeleteDocument}

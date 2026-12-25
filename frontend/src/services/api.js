@@ -39,10 +39,20 @@ export function isAbort(err) {
 
 // ─── Upload ──────────────────────────────────────────────────
 
-export async function uploadFile(file) {
+export async function getLibrary(language, signal) {
+  const { data } = await API.get('/library', { params: { language }, signal });
+  return data;
+}
+
+export async function openBook(id) {
+  const { data } = await API.post('/library/' + id + '/open', null, { timeout: TIMEOUTS.upload });
+  return data;
+}
+
+export async function uploadFile(file, recover) {
   const form = new FormData();
   form.append('file', file);
-  const { data } = await API.post('/upload', form, { timeout: TIMEOUTS.upload });
+  const { data } = await API.post('/upload', form, { params: { recover }, timeout: TIMEOUTS.upload });
   return data;
 }
 

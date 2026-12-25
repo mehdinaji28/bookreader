@@ -96,16 +96,20 @@ class SQLiteRepository:
     def coverage(self, language, total_pages):
         sid = self.storage.structure_id
         with self.storage.db.session() as session:
-            indexed = session.scalar(select(func.count()).select_from(Page)
-                                     .filter_by(structure_id=sid, indexed=True))
-            query = (select(func.count(Translation.text), func.count(StoredParagraph.paragraph_id))
-                     .select_from(StoredParagraph)
-                     .outerjoin(Translation, and_(
-                         Translation.paragraph_id == StoredParagraph.paragraph_id,
-                         Translation.target_language == language))
-                     .where(StoredParagraph.structure_id == sid, StoredParagraph.translatable))
-            done, total = session.execute(query).one()
-            return done, total, (100 * done / total if indexed == total_pages and total else None)
+            return self.coverage_in(session, sid, language, total_pages)
+
+    @staticmethod
+    def coverage_in(session, sid, language, total_pages):
+        indexed = session.scalar(select(func.count()).select_from(Page)
+                                 .filter_by(structure_id=sid, indexed=True))
+        query = (select(func.count(Translation.text), func.count(StoredParagraph.paragraph_id))
+                 .select_from(StoredParagraph)
+                 .outerjoin(Translation, and_(
+                     Translation.paragraph_id == StoredParagraph.paragraph_id,
+                     Translation.target_language == language))
+                 .where(StoredParagraph.structure_id == sid, StoredParagraph.translatable))
+        done, total = session.execute(query).one()
+        return done, total, (100 * done / total if indexed == total_pages and total else None)
 
     def _write(self, key, expected, *, state=None, version=None, undo=False):
         if self._closed:
