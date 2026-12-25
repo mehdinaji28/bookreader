@@ -2,11 +2,10 @@ import { FiArrowLeft, FiBookOpen, FiMoon, FiSun } from 'react-icons/fi';
 import DocumentMenu from './DocumentMenu';
 import ModelMenu from './ModelMenu';
 
-// Top bar. With a document: its title (document menu), the language pill and the
-// model chip. Without one (Welcome): only the app's name and the theme button.
 export default function AppHeader({
   docInfo,
   currentPage,
+  onLibrary,
   onOpenNew,
   onDelete,
   languages,
@@ -35,27 +34,30 @@ export default function AppHeader({
       </div>
 
       {docInfo && (
-        <div className="flex items-center gap-1 p-1 rounded-full bg-surface border border-line">
-          {/* The backend detects the book's language itself; only the target is chosen */}
-          <span className="px-3.5 h-9 flex items-center text-[13px] text-ink-2">زبان کتاب</span>
-          <FiArrowLeft size={15} className="text-ink-2" aria-hidden="true" />
-          <label className="sr-only" htmlFor="target-lang">
-            زبان مقصد
-          </label>
-          <select
-            id="target-lang"
-            value={targetLang}
-            onChange={(e) => onLangChange(e.target.value)}
-            className="h-9 px-4 rounded-full text-[13px] font-semibold text-accent bg-accent-soft border-0 cursor-pointer appearance-none text-center"
-          >
-            {Object.entries(languages).map(([code, info]) => (
-              <option key={code} value={code} className="bg-surface text-ink">
-                {info.name}
-              </option>
-            ))}
-          </select>
-        </div>
+        <button type="button" className="text-sm text-accent font-bold px-3 py-2 rounded-lg hover:bg-sunken"
+          id="return-library" onClick={onLibrary}>کتابخانه</button>
       )}
+
+      <div className="flex items-center gap-1 p-1 rounded-full bg-surface border border-line">
+        {/* The backend detects the book's language itself; only the target is chosen */}
+        <span className="px-3.5 h-9 flex items-center text-[13px] text-ink-2">زبان کتاب</span>
+        <FiArrowLeft size={15} className="text-ink-2" aria-hidden="true" />
+        <label className="sr-only" htmlFor="target-lang">
+          زبان مقصد
+        </label>
+        <select
+          id="target-lang"
+          value={targetLang}
+          onChange={(e) => onLangChange(e.target.value)}
+          className="h-9 px-4 rounded-full text-[13px] font-semibold text-accent bg-accent-soft border-0 cursor-pointer appearance-none text-center"
+        >
+          {Object.entries(languages).map(([code, info]) => (
+            <option key={code} value={code} className="bg-surface text-ink">
+              {info.name}
+            </option>
+          ))}
+        </select>
+      </div>
 
       <div className="flex items-center gap-2">
         {docInfo && <ModelMenu {...modelMenu} />}

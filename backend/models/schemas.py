@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel, Field, StrictInt
 from typing import Optional, Literal
 
@@ -66,3 +67,10 @@ class DocumentInfo(BaseModel):
     filename: str
     total_pages: int
     file_type: str
+
+
+class LibraryBook(DocumentInfo):
+    book_id: int
+    total_pages: int | None
+    opened_at: datetime
+    translation_percent: float | None

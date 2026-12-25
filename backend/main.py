@@ -16,12 +16,13 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 import config
+from db.library import list_books, registered_copies
 from db.engine import Database, StorageError
 from db.documents import DocumentStore, delete_book
 from db.translations import SQLiteRepository
 from models.schemas import (
     TranslateRequest, RefineRequest, ChatRequest,
-    TranslateResponse, ChatResponse, DocumentInfo,
+    TranslateResponse, ChatResponse, DocumentInfo, LibraryBook,
     ParagraphRequest, VersionRequest, ReadingPosition,
 )
 from services import ollama_service, pdf_service, docx_service, epub_service
@@ -109,7 +110,7 @@ def ollama_errors(action: str):
 # ─── 4.2  Upload ──────────────────────────────────────────────
 
 @app.post("/api/upload", response_model=DocumentInfo)
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(file: UploadFile = File(...), recover: str | None = None):
     """آپلود فایل PDF / DOCX / EPUB"""
     ext = Path(file.filename).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -126,7 +127,56 @@ async def upload_document(file: UploadFile = File(...)):
         limit_mb = MAX_UPLOAD_BYTES / (1024 * 1024)
         raise HTTPException(413, f"فایل بزرگ‌تر از سقف مجاز است ({limit_mb:g} MB).")
 
-    # استخراج اطلاعات سند
+    try:
+        async with app.state.catalog_lock:
+            if recover is not None:
+                record = await run_in_threadpool(registered_copies, app.state.db, recover)
+                if not record:
+                    raise HTTPException(404, "کتاب حذف شده است.")
+                if record[1] != saved or record[2][0][1] != ext:
+                    raise HTTPException(409, "این فایل با کتاب انتخاب‌شده مطابقت ندارد.")
+            return await _attach(doc_id, doc_id, save_path, ext, saved, Path(file.filename).name)
+    except BaseException:
+        save_path.unlink(missing_ok=True)
+        raise
+
+
+@app.get("/api/library", response_model=list[LibraryBook])
+def library(language: str = "fa"):
+    return list_books(app.state.db, language)
+
+
+def _matches(path, expected):
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_UPLOAD_BYTES:
+            return False
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest() == expected
+    except OSError:
+        return False
+
+
+@app.post("/api/library/{doc_id}/open", response_model=DocumentInfo)
+async def open_book(doc_id: str):
+    async with app.state.catalog_lock:
+        record = await run_in_threadpool(registered_copies, app.state.db, doc_id)
+        if not record:
+            raise HTTPException(404, "کتاب حذف شده است.")
+        name, fingerprint, copies = record
+        for key, ext in copies:
+            if ext not in SUPPORTED_EXTENSIONS or str(uuid.UUID(key)) != key:
+                raise StorageError()
+            path = UPLOAD_DIR / (key + ext)
+            if await run_in_threadpool(_matches, path, fingerprint):
+                return await _attach(str(uuid.uuid4()), key, path, ext, fingerprint, name)
+        raise HTTPException(410, "کپی سالم کتاب پیدا نشد. همان فایل را دوباره انتخاب کنید.")
+
+
+async def _attach(doc_id, copy_id, save_path, ext, saved, filename):
+    # The catalog lock protects the file until this reader is registered.
     try:
         info = await run_in_threadpool(_read_document, str(save_path), ext)
         index = await run_in_threadpool(
@@ -135,48 +185,41 @@ async def upload_document(file: UploadFile = File(...)):
             profile=info.get("profile"), cache=info.get("page_cache"),
         )
     except Exception:
-        save_path.unlink(missing_ok=True)
         raise HTTPException(500, "خواندن فایل ممکن نشد. قالب و محتوای فایل را بررسی کنید.") from None
+    try:
+        storage, position = await run_in_threadpool(
+            DocumentStore.register, app.state.db, copy_id, saved, filename,
+            ext, index.version, index.total_pages, existing=doc_id != copy_id)
+        index.storage = storage
+    except ValueError as exc:
+        index.close()
+        raise HTTPException(409, str(exc)) from None
+    except BaseException:
+        index.close()
+        raise
+    repository = SQLiteRepository(storage)
+    reader = ReadingProgress(index)
+    shared = next((doc["translation_manager"].group for doc in documents.values()
+                   if doc["storage"] == storage), None)
+    manager = TranslationManager(repository, shared)
+    documents[doc_id] = {
+        "book_id": storage.book_id,
+        "copy_id": copy_id,
+        "storage": storage,
+        "translations": repository,
+        "translation_manager": manager,
+        "reader": reader,
+        "paragraphs": ParagraphTranslation(index, manager),
+        "document_fingerprint": saved,
+        "paragraph_index": index,
+        "path": str(save_path),
+        "filename": filename,
+        "type": ext.lstrip("."),
+        **info,
+    }
 
-    async with app.state.catalog_lock:
-        try:
-            storage, position = await run_in_threadpool(
-                DocumentStore.register, app.state.db, doc_id, saved, Path(file.filename).name,
-                ext, index.version, index.total_pages)
-            index.storage = storage
-        except ValueError as exc:
-            save_path.unlink(missing_ok=True)
-            raise HTTPException(409, str(exc)) from None
-        except Exception:
-            save_path.unlink(missing_ok=True)
-            raise
-        repository = SQLiteRepository(storage)
-        reader = ReadingProgress(index)
-        shared = next((doc["translation_manager"].group for doc in documents.values()
-                       if doc["storage"] == storage), None)
-        manager = TranslationManager(repository, shared)
-        documents[doc_id] = {
-            "book_id": storage.book_id,
-            "storage": storage,
-            "translations": repository,
-            "translation_manager": manager,
-            "reader": reader,
-            "paragraphs": ParagraphTranslation(index, manager),
-            "document_fingerprint": saved,
-            "paragraph_index": index,
-            "path": str(save_path),
-            "filename": file.filename,
-            "type": ext.lstrip("."),
-            **info,
-        }
-
-    return DocumentInfo(
-        document_id=doc_id,
-        filename=file.filename,
-        **position,
-        total_pages=info["total_pages"],
-        file_type=ext.lstrip("."),
-    )
+    return DocumentInfo(document_id=doc_id, filename=filename, **position,
+                        total_pages=info["total_pages"], file_type=ext.lstrip("."))
 
 
 def _save_upload(source, save_path: Path) -> str | None:
@@ -254,15 +297,17 @@ async def delete_document(doc_id: str):
 
     async with app.state.catalog_lock:
         try:
-            copies = await run_in_threadpool(delete_book, app.state.db, doc_id, unlink_copy)
+            key = documents.get(doc_id, {}).get("copy_id", doc_id)
+            copies = await run_in_threadpool(delete_book, app.state.db, key, unlink_copy)
             if not copies:
                 raise HTTPException(404, "سند ثبت‌شده پیدا نشد.")
         except OSError:
             raise HTTPException(409, "حذف کامل نشد. فایل‌های باز را ببندید و دوباره تلاش کنید.")
         finally:
             # Even on partial failure, never serve an upload whose file is gone.
-            for key in removed:
-                if doc := documents.pop(key, None):
+            for session_id, doc in list(documents.items()):
+                if doc["copy_id"] in removed:
+                    documents.pop(session_id)
                     doc["paragraphs"].close()
                     doc["paragraph_index"].close()
                     if "page_cache" in doc:

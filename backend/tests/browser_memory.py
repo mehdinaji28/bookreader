@@ -71,7 +71,7 @@ def wait(read, seconds=8):
     raise AssertionError("Browser timeout")
 
 
-def exercise(ws, url, path):
+def browser_tools(ws):
     def send(method, **params):
         ws.send(json.dumps(dict(id=1, method=method, params=params)))
         while True:
@@ -91,6 +91,12 @@ def exercise(ws, url, path):
         except AssertionError:
             print(ascii(js("document.body.innerText.slice(0,450)")))
             raise AssertionError(expression)
+
+    return send, js, check
+
+
+def exercise(ws, url, path):
+    send, js, check = browser_tools(ws)
 
     def upload():
         send("Page.navigate", url=url)
@@ -187,11 +193,13 @@ def exercise(ws, url, path):
     assert len(calls) == 2
     print("stale confirmation blocked, fresh restart OK", flush=True)
     remove(False)
-    for code in (404, 409):
-        remove(True)
-        check(f"document.body.innerText.includes('test-{code}')")
-        assert js("!!document.querySelector('[data-pid]')")
     remove(True)
+    check("document.body.innerText.includes('test-404')")
+    assert js("!!document.querySelector('[data-pid]')")
+    remove(True)
+    check("document.querySelector('[role=alertdialog]')?.innerText.includes('test-409')")
+    assert js("!!document.querySelector('[data-pid]')")
+    js("document.querySelector('[role=alertdialog] button').click()")
     check("!document.querySelector('[data-pid]')")
     assert not list(main.UPLOAD_DIR.iterdir())
     upload()
@@ -263,7 +271,7 @@ def exercise(ws, url, path):
     print("join active translation and read already finished result OK")
 
 
-def run(folder):
+def run(folder, scenario=exercise, profile_name="browser"):
     main.UPLOAD_DIR = folder / "uploads"
     main.DB_PATH = folder / "test.sqlite3"
     os.environ["TRANSLATE_TEST_ROOT"] = str(folder)
@@ -272,9 +280,10 @@ def run(folder):
     main.ollama_service.chat_with_context = chat
     httpx.AsyncHTTPTransport.handle_async_request = offline
     main.ollama_service.stream_translate = generate
-    main.app.mount("/", StaticFiles(directory=ROOT / "frontend/dist", html=True))
+    if not any(isinstance(getattr(route, "app", None), StaticFiles) for route in main.app.routes):
+        main.app.mount("/", StaticFiles(directory=ROOT / "frontend/dist", html=True))
     path = make_pdf(folder, [[(30, 90, f"First {i}."), (30, 310, f"Second {i}.")] for i in range(4)])
-    profile = folder / "browser"
+    profile = folder / profile_name
     browser = os.environ.get("TEST_CHROME", r"C:\Program Files\Google\Chrome\Application\chrome.exe")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -295,7 +304,7 @@ def run(folder):
             page = next(p for p in pages if p["type"] == "page")
             with connect(page["webSocketDebuggerUrl"], proxy=None) as ws:
                 try:
-                    exercise(ws, url, path)
+                    scenario(ws, url, path)
                 finally:
                     with suppress(ConnectionClosed):
                         ws.send(json.dumps({"id": 2, "method": "Browser.close"}))
