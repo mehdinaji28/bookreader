@@ -193,11 +193,13 @@ def exercise(ws, url, path):
     assert len(calls) == 2
     print("stale confirmation blocked, fresh restart OK", flush=True)
     remove(False)
-    for code in (404, 409):
-        remove(True)
-        check(f"document.body.innerText.includes('test-{code}')")
-        assert js("!!document.querySelector('[data-pid]')")
     remove(True)
+    check("document.body.innerText.includes('test-404')")
+    assert js("!!document.querySelector('[data-pid]')")
+    remove(True)
+    check("document.querySelector('[role=alertdialog]')?.innerText.includes('test-409')")
+    assert js("!!document.querySelector('[data-pid]')")
+    js("document.querySelector('[role=alertdialog] button').click()")
     check("!document.querySelector('[data-pid]')")
     assert not list(main.UPLOAD_DIR.iterdir())
     upload()

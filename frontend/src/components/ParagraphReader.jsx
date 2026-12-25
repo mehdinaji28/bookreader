@@ -1,25 +1,38 @@
-import { useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { FiCopy, FiEdit3, FiSquare } from 'react-icons/fi';
 import useParagraphs, { translatable } from '../lib/useParagraphs';
 import { fa } from '../lib/ui';
-import { recordPosition, errorMessage } from '../services/api';
+import { changeVersion, recordPosition, errorMessage } from '../services/api';
 import ConfirmDialog from './ConfirmDialog';
 import ReadingDialog from './ReadingDialog';
 import PdfGuide from './PdfGuide';
 import PdfTable from './PdfTable';
 import './ParagraphReader.css';
 
+// Opening the editor without changing the text leaves nothing to save.
+const unsaved = draft => draft.value !== draft.original;
+
 export default function ParagraphReader(props) {
-  const [drafts, setDrafts] = useState({});
+  const [drafts, showDrafts] = useState({});
+  // The ref is the current truth between renders and survives a language change.
+  const latestDraftsRef = useRef(drafts);
+  const setDrafts = update => {
+    latestDraftsRef.current = update(latestDraftsRef.current);
+    showDrafts(latestDraftsRef.current);
+  };
+  const savingRef = useRef(Promise.resolve());
+  // One position queue per open book: a language change must not start a second one.
+  const positionRef = useRef({ pending: Promise.resolve(), timer: null, target: null, unsent: false });
   const [preload, setPreload] = useState(false);
   // The source selection belongs to the document, not the language-specific stream.
   const [active, setActive] = useState(props.initialParagraph || '');
   return <Reader key={props.language} {...props} drafts={drafts} setDrafts={setDrafts}
+    latestDraftsRef={latestDraftsRef} savingRef={savingRef} positionRef={positionRef}
     active={active} setActive={setActive} preload={preload} setPreload={setPreload} />;
 }
 
-function Reader({ ref, drafts, setDrafts, ...props }) {
+function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRef, ...props }) {
   const { page, pageData, loading, language, onSelect, onPage, mode, swapped, view, setView } = props;
   const { preload, setPreload } = props;
   const { rows, targets, count, complete, busy, error, stop, change, prefetching,
@@ -34,8 +47,6 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
   const empty = !loading && ready && !rows.length;
   const draftKey = row => language + ':' + row.paragraph_id;
   const draft = row => drafts[draftKey(row)];
-  const latestDrafts = useRef(drafts);
-  useLayoutEffect(() => { latestDrafts.current = drafts; }, [drafts]);
   const editing = rows.some(r => draft(r));
   const editor = rows.find(row => draft(row)?.single);
   const prose = targets.filter(r => r.block_kind !== 'table');
@@ -47,34 +58,36 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
   const translationDir = ['fa', 'ar'].includes(language) ? 'rtl' : 'ltr';
 
   // Serialize writes so a slow previous page cannot overwrite the final selection.
-  const pending = useRef(Promise.resolve());
-  const timer = useRef(null);
-  const enqueuePosition = (id, number, paragraph) => {
-    pending.current = pending.current.catch(() => {}).then(() => recordPosition(id, number, paragraph));
-    return pending.current;
-  };
+  const sendPosition = useCallback(() => {
+    const queue = positionRef.current;
+    const { page: number, paragraph } = queue.target;
+    clearTimeout(queue.timer);
+    queue.unsent = false;
+    queue.pending = queue.pending.catch(() => {}).then(() => recordPosition(docId, number, paragraph));
+    return queue.pending;
+  }, [docId, positionRef]);
   useEffect(() => {
     if (!ready || loading || !pageData) return;
     let current = true;
-    timer.current = setTimeout(() => {
-      timer.current = null;
-      enqueuePosition(docId, page, selected).catch(err => {
+    const queue = positionRef.current;
+    queue.target = { page, paragraph: selected };
+    queue.unsent = true;
+    queue.timer = setTimeout(() => {
+      sendPosition().catch(err => {
         if (current) setNotice({ page, message: errorMessage(err) });
       });
     }, image && selected ? 180 : 0);
-    return () => { current = false; clearTimeout(timer.current); };
-  }, [docId, page, pageData, ready, loading, selected, image]);
+    // An unsent target stays in the queue, so leaving right now still records it.
+    return () => { current = false; clearTimeout(queue.timer); };
+  }, [page, pageData, ready, loading, selected, image, positionRef, sendPosition]);
 
   useImperativeHandle(ref, () => ({
     flushPosition: () => {
-      if (!ready || loading || !pageData) return pending.current;
-      if (timer.current === null) {
-        return pending.current.catch(() => enqueuePosition(docId, page, selected));
-      }
-      clearTimeout(timer.current);
-      timer.current = null;
-      return enqueuePosition(docId, page, selected);
+      const queue = positionRef.current;
+      return queue.unsent ? sendPosition() : queue.pending.catch(sendPosition);
     },
+    hasUnsavedEdits: () => Object.values(latestDraftsRef.current).some(unsaved),
+    saveEdits,
     stop,
     translate: () => { if (!disabled && !complete) translate(); },
   }));
@@ -113,26 +126,62 @@ function Reader({ ref, drafts, setDrafts, ...props }) {
       const key = draftKey(row);
       if (value === undefined) delete next[key];
       else next[key] = { revision: old[key]?.revision ?? row.revision, value,
+        original: old[key]?.original ?? row.text,
         single: old[key]?.single ?? single };
       return next;
     });
   }
 
-  async function save(row) {
+  // One save at a time: leaving the book waits for a save that is already running.
+  function queueSave(work) {
+    const result = savingRef.current.then(work);
+    savingRef.current = result.catch(() => {});
+    return result;
+  }
+
+  function finishDraft(key, submitted, revision) {
+    setDrafts(old => {
+      if (!old[key]) return old;
+      const next = { ...old };
+      if (old[key] === submitted) delete next[key];
+      else next[key] = { ...old[key], revision, original: submitted.value };
+      return next;
+    });
+  }
+
+  // Edits can belong to other pages and languages, so this works from the drafts alone.
+  function saveEdits() {
+    return queueSave(async () => {
+      let saved = false;
+      try {
+        for (const [key, submitted] of Object.entries(latestDraftsRef.current)) {
+          if (!unsaved(submitted)) continue;
+          if (!submitted.value.trim()) throw new Error('متن یکی از ویرایش‌ها خالی است.');
+          const split = key.indexOf(':');
+          const entry = await changeVersion(docId, key.slice(split + 1), {
+            action: 'edit', text: submitted.value, revision: submitted.revision,
+            target_lang: key.slice(0, split), model: props.model,
+          });
+          finishDraft(key, submitted, entry.revision);
+          saved = true;
+        }
+      } finally {
+        if (saved) retry();
+      }
+    });
+  }
+
+  const save = row => queueSave(() => saveDraft(row));
+
+  async function saveDraft(row) {
     const key = draftKey(row);
-    const submitted = latestDrafts.current[key];
+    const submitted = latestDraftsRef.current[key];
     if (!submitted) return true;
     const { value, revision } = submitted;
     if (!value.trim()) return false;
     const entry = value === row.text ? row : await change({ ...row, revision }, 'edit', value);
     if (!entry) return false;
-    setDrafts(old => {
-      if (!old[key]) return old;
-      const next = { ...old };
-      if (old[key] === submitted) delete next[key];
-      else next[key] = { ...old[key], revision: entry.revision };
-      return next;
-    });
+    finishDraft(key, submitted, entry.revision);
     return true;
   }
 

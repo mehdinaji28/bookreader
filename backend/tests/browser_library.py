@@ -1,17 +1,24 @@
 """Run python backend/tests/browser_library.py after building frontend/dist.
 Requires Chrome (or TEST_CHROME) and the same dependencies as browser_memory.
+Add "persistence" or "fixes" to run one part; the parts can run side by side.
 """
 import asyncio
 from pathlib import Path
+import sys
 import tempfile
+import threading
+import time
 
 from fastapi.responses import JSONResponse
 
-from browser_memory import browser_tools, run, main, calls, delete_errors, ROOT
+from browser_memory import browser_tools, run, main, calls, delete_errors, wait, ROOT
 
 saved = {}
 requests = []
 fail_list = [True]
+deletes = []
+save_errors = []  # one item per save: True fails it
+held = {}  # "gate": the next position request waits for it before reaching the database
 
 
 @main.app.middleware("http")
@@ -23,6 +30,15 @@ async def simulate(request, call_next):
         await asyncio.sleep(.8)
         fail_list.clear()
         return JSONResponse({"detail": "test-offline"}, status_code=503)
+    if request.method == "DELETE":
+        deletes.append(request.url.path)
+        await asyncio.sleep(.3)
+    if request.url.path.endswith("/versions") and save_errors and save_errors.pop(0):
+        return JSONResponse({"detail": "test-save"}, status_code=409)
+    if request.url.path.endswith("/position") and "gate" in held:
+        gate = held.pop("gate")
+        held["entered"].set()
+        await asyncio.to_thread(gate.wait, 20)
     return await call_next(request)
 
 
@@ -109,11 +125,10 @@ def scenario(ws, url, path):
         send("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape")
         check("document.activeElement.matches('.library-delete')")
         delete_errors.append(409)
-        for attempt in range(2):
-            click(".library-delete")
-            click("[role=alertdialog] button")
-            if not attempt:
-                check("document.body.innerText.includes('test-409')")
+        click(".library-delete")
+        click("[role=alertdialog] button")
+        check("document.querySelector('[role=alertdialog]')?.innerText.includes('test-409')")
+        click("[role=alertdialog] button")
         count(1)
         print("restart, translation, narrow themes, cancel, retry and delete OK")
     else:
@@ -138,13 +153,221 @@ def scenario(ws, url, path):
     saved["phase"] = phase + 1
 
 
+def fixes(ws, url, path):
+    """Unsaved edits, position order, the side navigation and a failed deletion."""
+    send, js, check = browser_tools(ws)
+    dialog = "document.querySelector('[role=alertdialog]')"
+
+    def click(selector):
+        check(f'!!document.querySelector("{selector}:enabled")')
+        js(f'document.querySelector("{selector}").click()')
+
+    def press(label, root="document"):
+        found = f"Array.from({root}?.querySelectorAll('button:enabled') || []).find(b => b.innerText.trim() === '{label}')"
+        check(f"!!({found})")
+        js(f"({found}).click()")
+
+    def key(name, **more):
+        for kind in ("keyDown", "keyUp"):
+            send("Input.dispatchKeyEvent", type=kind, key=name, code=name, **more)
+
+    def upload(source):
+        node = send("DOM.getDocument")["root"]["nodeId"]
+        target = send("DOM.querySelector", nodeId=node, selector="input[type=file]")["nodeId"]
+        send("DOM.setFileInputFiles", nodeId=target, files=[str(source)])
+        check("!!document.querySelector('[data-pid]')")
+
+    def on_page(number):
+        check(f"document.getElementById('page-number')?.value === '{number}'"
+              " && document.querySelectorAll('[data-pid]').length === 2")
+
+    def language(code):
+        js(f"""(() => {{const s=document.querySelector('#target-lang');s.value='{code}';
+            s.dispatchEvent(new Event('change',{{bubbles:true}}))}})()""")
+
+    def type_in(i, text):
+        js(f"""(() => {{const t=document.querySelectorAll('textarea.reading-fa')[{i}];
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(t,'{text}');
+            t.dispatchEvent(new Event('input',{{bubbles:true}}))}})()""")
+
+    def typed(i, text):
+        check(f"document.querySelectorAll('textarea.reading-fa')[{i}]?.value === '{text}'")
+
+    def in_library(n):
+        check(f"!document.querySelector('[data-pid]') && document.querySelectorAll('.library-card').length === {n}")
+        wait(lambda: not main.documents)
+
+    def shows(text):
+        check(f"document.querySelector('.book-rows')?.innerText.includes('{text}')")
+
+    send("Page.navigate", url=url)
+    check("!!document.querySelector('.library')")
+    check("document.body.innerText.includes('هنوز کتابی ندارید')")
+
+    # 11. Unsaved edits
+    upload(path)
+    for i in range(2):
+        js(f"document.querySelectorAll('[data-pid]')[{i}].click()")
+        check(f"document.querySelectorAll('[data-pid]')[{i}].innerText.includes('Synthetic translation.')")
+        check("!Array.from(document.querySelectorAll('button')).some(b => b.innerText === 'توقف')")
+    press("ویرایش صفحه")
+    click("#return-library")  # an untouched editor is not an unsaved edit
+    in_library(1)
+    click(".library-open")
+    press("ویرایش صفحه")
+    type_in(0, "First edit.")
+    type_in(1, "Second edit.")
+    js("document.querySelector('#return-library').focus()")
+    click("#return-library")
+    press("انصراف", dialog)
+    check(f"!{dialog}")
+    assert js("document.activeElement.id") == "return-library"
+    typed(0, "First edit.")
+    save_errors[:] = [True]
+    click("#return-library")
+    press("ذخیره و بازگشت", dialog)
+    check(f"{dialog}?.innerText.includes('test-save')")
+    key("Escape")
+    check(f"!{dialog}")
+    typed(0, "First edit.")
+    typed(1, "Second edit.")
+    save_errors[:] = [False, True]  # the first paragraph is saved, the second is not
+    click("#return-library")
+    press("ذخیره و بازگشت", dialog)
+    check(f"{dialog}?.innerText.includes('test-save')")
+    press("انصراف", dialog)
+    typed(0, "Second edit.")
+    shows("First edit.")
+    # The edit stays unsaved behind another page and another language.
+    click("button[aria-label*=بعد]")
+    on_page("۲")
+    language("de")
+    on_page("۲")
+    click("#return-library")
+    press("ذخیره و بازگشت", dialog)
+    in_library(1)
+    language("fa")
+    click(".library-open")
+    on_page("۲")
+    click("button[aria-label*=قبل]")
+    shows("First edit.")
+    shows("Second edit.")
+    press("ویرایش صفحه")
+    type_in(0, "Dropped edit.")
+    click("nav button[title=کتابخانه]")
+    press("بازگشت بدون ذخیره", dialog)
+    in_library(1)
+    click(".library-open")
+    shows("First edit.")
+    assert not js("document.body.innerText.includes('Dropped edit.')")
+    print("unsaved edits: cancel, failure, save and discard OK", flush=True)
+
+    # 12. A slow position request cannot overwrite a newer one from another language.
+    on_page("۱")
+    time.sleep(.4)
+    gate = threading.Event()
+    held.update(entered=threading.Event(), gate=gate)
+    try:
+        js("document.querySelectorAll('[data-pid]')[1].click()")
+        assert held["entered"].wait(5)
+        language("de")
+        on_page("۱")
+        click("button[aria-label*=بعد]")
+        on_page("۲")
+        pids = js("Array.from(document.querySelectorAll('[data-pid]')).map(p => p.dataset.pid)")
+        js("document.querySelectorAll('[data-pid]')[1].click()")
+        check("document.querySelectorAll('[data-pid]')[1].innerText.includes('Synthetic translation.')")
+        time.sleep(.5)
+    finally:
+        gate.set()
+    time.sleep(.3)
+    click("#return-library")
+    in_library(1)
+    check("document.querySelector('.library-card').innerText.includes('صفحهٔ ۲ از')")
+    click(".library-open")
+    on_page("۲")
+    check(f"document.querySelector('.pair.active')?.dataset.pid === '{pids[1]}'")
+    # Leaving before the new language has loaded still records the last selection.
+    time.sleep(.4)
+    js("""void (async () => {
+        const rendered = () => new Promise(done => setTimeout(done));
+        document.querySelectorAll('[data-pid]')[0].click();
+        await rendered();
+        const s=document.querySelector('#target-lang');s.value='fa';
+        s.dispatchEvent(new Event('change',{bubbles:true}));
+        await rendered();
+        document.querySelector('#return-library').click()})()""")
+    in_library(1)
+    click(".library-open")
+    on_page("۲")
+    check(f"document.querySelector('.pair.active')?.dataset.pid === '{pids[0]}'")
+    print("position order across languages OK", flush=True)
+
+    # 13. Side navigation
+    click("nav button[title=کتابخانه]")
+    in_library(1)
+    check("document.querySelector('.library-open').innerText.includes('ادامه از صفحهٔ ۲')")
+    click(".library-open")
+    on_page("۲")
+    js("document.querySelector('header button[title*=حالت]').focus()")
+    key("Tab", windowsVirtualKeyCode=9)
+    assert js("document.activeElement.title") == "کتابخانه"
+    key("Enter", windowsVirtualKeyCode=13, text="\r")
+    in_library(1)
+    click(".library-open")
+    on_page("۲")
+    click("#return-library")
+    in_library(1)
+    print("side navigation by click and keyboard OK", flush=True)
+
+    # 14. A failed deletion stays in its own dialog
+    upload(ROOT / "test_docs/sample.docx")
+    click("#return-library")
+    in_library(2)
+    target = ".library-stack .library-delete"
+    deletes.clear()
+    delete_errors[:] = [409]
+    js(f"document.querySelector('{target}').focus()")
+    click(target)
+    press("حذف کن", dialog)
+    check(f"{dialog}?.innerText.includes('test-409')")
+    key("Escape")
+    check(f"!{dialog}")
+    assert js(f"document.activeElement.matches('{target}')")
+    time.sleep(.4)
+    assert len(deletes) == 1
+    delete_errors[:] = [409]
+    click(target)
+    assert not js(f"{dialog}.innerText.includes('test-409')")
+    press("حذف کن", dialog)
+    assert js(f"{dialog}.querySelectorAll('button:enabled').length") == 0
+    key("Escape")
+    js(f"{dialog}.querySelector('button').click()")
+    check(f"{dialog}?.innerText.includes('test-409')")
+    assert js(f"{dialog}.innerText.includes('book.pdf')")
+    press("تلاش دوباره", dialog)
+    check(f"!{dialog}")
+    in_library(1)
+    check("document.querySelector('.library-card').innerText.includes('sample.docx')")
+    assert len(deletes) == 3 and len(set(deletes)) == 1
+    print("failed deletion: message, cancel and retry in the dialog OK", flush=True)
+
+
 if __name__ == "__main__":
+    part = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if part not in ("all", "persistence", "fixes"):
+        sys.exit("Unknown part: " + part)
     delete_errors.clear()
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
-        folder = Path(temp)
-        for step in range(3):
-            requests.clear()
-            if step == 2:
-                for copy in (folder / "uploads").glob("*.docx"):
-                    copy.unlink()
-            run(folder, scenario, f"profile-{step}")
+    if part != "fixes":
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            folder = Path(temp)
+            for step in range(3):
+                requests.clear()
+                if step == 2:
+                    for copy in (folder / "uploads").glob("*.docx"):
+                        copy.unlink()
+                run(folder, scenario, f"profile-{step}")
+    if part != "persistence":
+        fail_list.clear()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            run(Path(temp), fixes)

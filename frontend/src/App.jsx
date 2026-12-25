@@ -67,6 +67,8 @@ export default function App() {
   const [pageAttempt, setPageAttempt] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleteError, setDeleteError] = useState(''); // shown inside the delete confirmation
+  const [leaving, setLeaving] = useState(null); // unsaved edits: { error } while the user decides
   const [missing, setMissing] = useState(null);
   const [refresh, setRefresh] = useState(0);
   const recovery = useRef(null);
@@ -223,9 +225,26 @@ export default function App() {
     resetConversation();
   };
 
-  const returnToLibrary = async () => {
+  // Every way back to the library comes through here. `edits` is the user's
+  // answer about unsaved edits: 'save' or 'discard'.
+  const returnToLibrary = async (edits) => {
     if (uploading) return;
+    if (!edits && reader.current?.hasUnsavedEdits()) {
+      setLeaving({});
+      return;
+    }
     setUploading(true);
+    if (edits === 'save') {
+      setLeaving({});
+      try {
+        await reader.current?.saveEdits();
+      } catch (err) {
+        setLeaving({ error: 'ویرایش ذخیره نشد: ' + errorMessage(err) });
+        setUploading(false);
+        return;
+      }
+    }
+    setLeaving(null);
     try {
       await reader.current?.flushPosition();
       await releaseDocument(docId);
@@ -238,17 +257,29 @@ export default function App() {
     }
   };
 
+  const askDelete = (book) => {
+    setDeleteError('');
+    setConfirmDelete(book);
+  };
+
   const handleDeleteDocument = async () => {
+    if (uploading) return;
     const book = confirmDelete;
-    setConfirmDelete(false);
     setUploading(true);
+    setDeleteError('');
     try {
       await deleteDocument(book.deleteId ?? book.document_id);
+      setConfirmDelete(false);
       closeDocument();
       setRefresh(n => n + 1);
     } catch (err) {
-      if (err.response?.status === 404) setRefresh(n => n + 1);
-      setError('خطا در حذف سند: ' + errorMessage(err));
+      const message = 'خطا در حذف سند: ' + errorMessage(err);
+      if (err.response?.status === 404) {
+        // The book is already gone, so there is nothing to try again.
+        setConfirmDelete(false);
+        setRefresh(n => n + 1);
+        setError(message);
+      } else setDeleteError(message);
     } finally {
       setUploading(false);
     }
@@ -322,7 +353,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!docId || uploading || confirmDelete || shortcuts) return;
+    if (!docId || uploading || confirmDelete || leaving || shortcuts) return;
     const onKey = (event) => {
       if (document.querySelector('[role="alertdialog"]')) return;
       if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey) return;
@@ -362,9 +393,9 @@ export default function App() {
         <AppHeader
           docInfo={docInfo}
           currentPage={currentPage}
-          onLibrary={returnToLibrary}
+          onLibrary={() => returnToLibrary()}
           onOpenNew={() => pickFile()}
-          onDelete={() => setConfirmDelete(docInfo)}
+          onDelete={() => askDelete(docInfo)}
           languages={languages}
           targetLang={targetLang}
           onLangChange={(lang) => {
@@ -396,7 +427,7 @@ export default function App() {
 
       {docInfo ? (
         <div inert={uploading} className="flex-1 flex min-h-0">
-          <SideNav current="reading" />
+          <SideNav current="reading" onLibrary={() => returnToLibrary()} />
 
           <main inert={narrow && chatOpen} className="@container flex-1 min-w-0 flex flex-col gap-2.5 px-5 max-sm:px-3 py-3 overflow-auto select-text">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -490,14 +521,29 @@ export default function App() {
         <Library language={targetLang} languageName={languages[targetLang]?.name?.split(' (')[0] || targetLang}
           refresh={refresh} busy={uploading} missing={missing}
           onPick={pickFile} onFile={file => enterBook(file)} onOpen={book => enterBook(null, book)}
-          onDelete={setConfirmDelete} />
+          onDelete={askDelete} />
       )}
+
+      <ConfirmDialog
+        open={Boolean(leaving)}
+        title="ویرایش‌های ذخیره‌نشده"
+        body="در این کتاب ویرایش‌هایی دارید که هنوز ذخیره نشده‌اند. اگر بدون ذخیره برگردید، از بین می‌روند."
+        safe
+        busy={uploading}
+        error={leaving?.error}
+        confirmLabel="ذخیره و بازگشت"
+        onConfirm={() => returnToLibrary('save')}
+        other={{ label: 'بازگشت بدون ذخیره', onClick: () => returnToLibrary('discard') }}
+        onCancel={() => setLeaving(null)}
+      />
 
       <ConfirmDialog
         open={Boolean(confirmDelete)}
         title={`«${confirmDelete?.filename ?? ''}» حذف شود؟`}
         body="همهٔ کپی‌های ثبت‌شدهٔ این کتاب در برنامه، متن، ترجمه‌ها و ویرایش‌های همهٔ زبان‌ها، پیش‌نویس‌ها و پیشرفت مطالعه حذف می‌شوند. فایل اصلی شما حفظ می‌شود. این کار برگشت‌پذیر نیست."
-        confirmLabel="حذف کن"
+        busy={uploading}
+        error={deleteError}
+        confirmLabel={deleteError ? 'تلاش دوباره' : 'حذف کن'}
         onConfirm={handleDeleteDocument}
         onCancel={() => setConfirmDelete(false)}
       />
