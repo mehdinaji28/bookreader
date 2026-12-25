@@ -86,6 +86,8 @@ class DocumentStore:
                             or row.kind != p.kind or row.table_json != layout
                             or pieces.get(p.paragraph_id) != sources):
                         raise ValueError("ساختار بند تغییر کرده است. نسخهٔ استخراج را بررسی کنید.")
+                    # A rule about what needs translating may be newer than this row.
+                    row.translatable = p.translatable
                     continue
                 session.add(StoredParagraph(
                     paragraph_id=p.paragraph_id, structure_id=sid, anchor=list(p.anchor),

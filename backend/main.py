@@ -385,7 +385,6 @@ async def paragraph_rows(doc_id: str, page_num: int, target_lang: str = "fa"):
                 row["spans"] = block.table_spans
                 row["estimated_grid"] = block.estimated_grid
                 row["cells"] = paragraph.cells
-                row["translatable"] = paragraph.translatable
             row["boxes"] = [
                 box for source in paragraph.sources if source.page == page_num
                 for box in structure.line_boxes(source.block)

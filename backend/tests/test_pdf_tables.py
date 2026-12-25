@@ -3,7 +3,7 @@ import json
 import fitz
 import pytest
 
-from pdf_fixtures import make_pdf
+from pdf_fixtures import SHADE, draw_pdf, make_pdf, shaded_table
 from services.paragraph_prompt import select_context
 from services.progress import translation_progress
 from test_paragraphs import upload
@@ -369,3 +369,144 @@ def test_output_limit_retries_groups_as_one_table(client, tmp_path, monkeypatch)
     assert [event["type"] for event in events] == ["job", "start", "paragraph_done", "done"]
     assert calls == [["r0c0", "r0c1", "r1c0"], ["r0c0"], ["r0c1", "r1c0"]]
     assert events[-2]["entry"]["translated_cells"][1] == ["translated Baseline", "92%"]
+
+
+FULL = [["Category", "Old way", "New way"],
+        ["Modeling\nand training", "Needs skill\nto train\na model", "Skill is\noptional"],
+        ["Dataset", "More about\nfeatures", "Less about\nfeatures"],
+        ["Speed\ntuning", "Useful", "Very useful"]]
+
+
+def page_rows(client, tmp_path, draw):
+    key, _ = upload(client, draw_pdf(tmp_path, draw))
+    return rows(client, f"/api/document/{key}")
+
+
+def test_shaded_table_keeps_white_rows(client, tmp_path):
+    row, = page_rows(client, tmp_path, shaded_table)
+    assert row["block_kind"] == "table"
+    assert row["cells"] == FULL
+    assert row["spans"] == {} and row["estimated_grid"] is False
+
+
+def test_header_only_shading_finds_rows(client, tmp_path):
+    body = [[[f"Item {r}{c}"] for c in range(3)] for r in range(4)]
+    body[2][1].append("second line")
+    row, = page_rows(client, tmp_path, lambda page: shaded_table(page, rows=body, shade={0}))
+    assert row["cells"] == [["\n".join(cell) for cell in line] for line in body]
+    assert row["estimated_grid"] is True
+
+
+def test_white_header_above_shaded_rows(client, tmp_path):
+    row, = page_rows(client, tmp_path, lambda page: shaded_table(page, shade={1, 3}))
+    assert row["cells"] == FULL
+
+
+def test_shaded_row_span(client, tmp_path):
+    body = [[[""], ["Model A"], ["Model B"]],
+            [["Score", "overall"], ["90%", "best"], ["79%", "best"]],
+            [[], ["83%", "plain"], ["71%", "plain"]]]
+    row, = page_rows(client, tmp_path, lambda page: shaded_table(page, rows=body, skip={(2, 0)}))
+    assert row["cells"] == [["", "Model A", "Model B"],
+                            ["Score\noverall", "90%\nbest", "79%\nbest"],
+                            ["", "83%\nplain", "71%\nplain"]]
+    assert row["spans"] == {"r1c0": [2, 1], "r2c0": [0, 0]}
+
+
+def test_unshaded_label_column_is_not_a_span(client, tmp_path):
+    row, = page_rows(client, tmp_path, lambda page: shaded_table(page, skip={(2, 0)}))
+    assert row["cells"] == FULL and row["spans"] == {}
+
+
+def test_shaded_column_span(client, tmp_path):
+    def draw(page):
+        shaded_table(page, rows=[[["Name"], ["Results"], []], [["One"], ["Low"], ["High"]],
+                                 [["Two"], ["Mid"], ["Top"]]], skip={(0, 1), (0, 2)})
+        page.draw_rect((180, 100, 540, 140), color=None, fill=SHADE)
+        page.insert_text((187, 124), "Results", fontname="hebo", fontsize=12)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert [len(line) for line in row["cells"]] == [3, 3, 3]
+    assert row["cells"][1:] == [["One", "Low", "High"], ["Two", "Mid", "Top"]]
+    assert row["spans"] == {"r0c1": [1, 2], "r0c2": [0, 0]}
+
+
+def test_shaded_table_clipped_at_edge(client, tmp_path):
+    xs = (50, 200, 350, 500, 700, 900)
+    body = [[[f"Cell {r}{c}"] for c in range(5)] for r in range(3)]
+    row, = page_rows(client, tmp_path, lambda page: shaded_table(page, rows=body, xs=xs))
+    assert [line[:4] for line in row["cells"]] == [[f"Cell {r}{c}" for c in range(4)] for r in range(3)]
+    assert all(0 <= edge <= 1 for edge in row["boxes"][0])
+
+
+def test_callout_is_not_a_table(client, tmp_path):
+    def draw(page):
+        page.draw_rect((50, 100, 540, 200), color=None, fill=SHADE)
+        for i in range(3):
+            page.insert_text((60, 125 + 20 * i), f"Line {i} of a note that explains the idea in full.", fontsize=12)
+        page.insert_text((50, 240), "The page continues with ordinary text below it.", fontsize=12)
+
+    assert all(row["block_kind"] != "table" for row in page_rows(client, tmp_path, draw))
+
+
+@pytest.mark.parametrize("between", ["", "A sentence between both tables that crosses every column edge."])
+def test_two_shaded_tables_stay_apart(client, tmp_path, between):
+    def draw(page):
+        end = shaded_table(page)
+        if between:
+            page.insert_text((50, end + 30), between, fontsize=12)
+        shaded_table(page, end + 60)
+
+    tables = [row for row in page_rows(client, tmp_path, draw) if row["block_kind"] == "table"]
+    assert [row["cells"] for row in tables] == [FULL, FULL]
+
+
+def test_caption_and_note_stay_outside_table(client, tmp_path):
+    def draw(page):
+        page.insert_text((50, 80), "Table 1. How the work has changed", fontsize=9)
+        page.insert_text((50, 92), "over time.", fontsize=9)
+        end = shaded_table(page)
+        page.insert_text((60, end + 30), "Many people would dispute this claim about the work.", fontsize=9)
+
+    caption, table, note = page_rows(client, tmp_path, draw)
+    assert caption["source"].startswith("Table 1.") and note["source"].startswith("Many people")
+    assert caption["translatable"] and note["translatable"]
+    assert table["cells"] == FULL
+    assert table["boxes"][0][1] == pytest.approx(100 / 800, abs=.002)
+
+
+def test_ruled_table_with_shading_uses_its_rules(client, tmp_path):
+    def draw(page):
+        end = shaded_table(page)
+        for x in (50, 180, 330, 540):
+            page.draw_line((x, 100), (x, end))
+        for y in (100, 140, 220, 280, end):
+            page.draw_line((50, y), (540, y))
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == FULL
+
+
+def test_blank_line_inside_a_white_cell(client, tmp_path):
+    def draw(page):
+        for top, bottom in ((100, 140), (280, 330)):
+            for left, right in ((50, 300), (300, 540)):
+                page.draw_rect((left, top, right, bottom), color=None, fill=SHADE)
+        for x, y, value in ((60, 124, "Name"), (310, 124, "Example"), (60, 164, "First"),
+                            (310, 164, "input text"), (310, 264, "output text"),
+                            (60, 304, "Second"), (310, 304, "more text")):
+            page.insert_text((x, y), value, fontsize=12)
+
+    row, = page_rows(client, tmp_path, draw)
+    assert row["cells"] == [["Name", "Example"], ["First", "input text\noutput text"], ["Second", "more text"]]
+
+
+def test_highlighted_code_is_not_a_table(client, tmp_path):
+    def draw(page):
+        for i, words in enumerate((["alpha"], ["beta", "gamma"], ["delta"], ["omega"])):
+            for j, word in enumerate(words):
+                x, y = 60 + 120 * j, 100 + 20 * i
+                page.draw_rect((x, y, x + 120, y + 20), color=None, fill=SHADE)
+                page.insert_text((x + 4, y + 15), word, fontsize=12, fontname="cour")
+
+    assert all(row["block_kind"] != "table" for row in page_rows(client, tmp_path, draw))

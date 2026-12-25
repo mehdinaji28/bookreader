@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { changeVersion, getParagraphs, streamParagraphs, stopParagraphJob, errorMessage } from '../services/api';
 
-export const translatable = row => row.block_kind === 'table'
-  ? row.translatable === true : !['code', 'protected'].includes(row.block_kind);
+export const translatable = row => row.translatable === true;
 
 // One instance per open document and language. Page changes keep the active stream.
 export default function useParagraphs({ docId, language, page, totalPages, model, paused, preload }) {

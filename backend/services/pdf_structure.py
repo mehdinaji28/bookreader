@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 
 import fitz
 
+from .markers import LABEL, superscript
+
 Box = tuple[float, float, float, float]
 Source = tuple[int, int]  # 1-based page number, 0-based block index
 
@@ -92,6 +94,30 @@ class PDFPage:
         return "\n\n".join(b.clean_text for b in self.blocks if b.clean_text)
 
 
+def _line_text(spans, main):
+    """Join the runs of a line, writing small raised note labels as superscripts."""
+    text = ""
+    for i, span in enumerate(spans):
+        part = span["text"]
+        label = part.strip()
+        following = "".join(s["text"] for s in spans[i + 1:]).lstrip()
+        size = main["size"]
+        lift = main["bbox"][3] - span["bbox"][3]  # An origin can belong to an added space.
+        # The note itself can open with a label as large as its small text.
+        small = span["size"] <= .9 * size and lift >= .15 * size
+        opening = not text.strip() and span["size"] <= 1.05 * size and lift >= .3 * size
+        if (LABEL.fullmatch(label) and (small or opening)
+                and not following.startswith(("/", "⁄"))):
+            mark = superscript(label)
+            if text.strip():
+                text = text.rstrip() + mark + part[len(part.rstrip()):]
+            else:
+                text += mark + ("" if following and not following[0].isalnum() else " ")
+        else:
+            text += part
+    return text
+
+
 def extract(page: fitz.Page) -> PDFPage:
     flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
     text_page = page.get_textpage(flags=flags)
@@ -102,10 +128,10 @@ def extract(page: fitz.Page) -> PDFPage:
         lines = []
         for row in block.get("lines", []):
             spans = row["spans"]
-            text = "".join(s["text"] for s in spans)
+            font = max(spans, key=lambda s: len(s["text"].strip()))
+            text = _line_text(spans, font)
             if not text.strip():
                 continue
-            font = max(spans, key=lambda s: len(s["text"].strip()))
             lines.append(PDFLine(
                 text, tuple(row["bbox"]), font["font"], font["size"],
                 bool(font["flags"] & fitz.TEXT_FONT_BOLD), number,

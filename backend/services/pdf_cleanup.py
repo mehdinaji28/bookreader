@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import replace
 from itertools import groupby
 
+from .markers import without_trailing_marker
 from .pdf_structure import PDFPage, PDFBlock
 
 # Match a margin by edge, relative baseline, type size and normalized text.
@@ -203,7 +204,8 @@ def _kind(line, size, cells, isolated):
     if line in cells or re.search(r"\S\s{3,}\S|[=∑∫√≈≤≥]|\w\^\d", text):
         return "protected"
     if len(text) <= 120 and (line.font_size >= size * 1.2 or
-                             (isolated and line.is_bold and not text.endswith((".", "!", "?")))):
+                             (isolated and line.is_bold
+                              and not without_trailing_marker(text).endswith((".", "!", "?")))):
         return "heading"
     return "body"
 
@@ -418,7 +420,7 @@ def _wraps(current, line, same_block, spacing):
     # Allow a return from a first-line indent, but never jump columns.
     if not .55 <= step <= (spacing + .25 if spacing else 2.05) or not -4 <= indent <= 1:
         return False
-    end = previous.text.rstrip().rstrip('”’"»)]')
+    end = without_trailing_marker(previous.text).rstrip('”’"»)]')
     start = line.text.lstrip()
     width = previous.bbox[2] - previous.bbox[0]
     if re.search(r"\b(?:Dr|Mr|Mrs|Ms|Prof|Fig|e\.g|i\.e)\.$", end, re.I):
@@ -502,7 +504,9 @@ def link(left: PDFPage, right: PDFPage) -> None:
             or abs(last.bbox[0] / left.width - first.bbox[0] / right.width) > .12
             or abs(last.font_size - first.font_size) > 1):
         return
-    end, start = a.clean_text, b.clean_text
+    end, start = without_trailing_marker(a.clean_text), b.clean_text
+    if not end:
+        return
     sentence = start[0].islower() and (end[-1].isalpha() or end[-1] in ",;\u00ad")
     if not (sentence or _hyphenated(end, start)):
         return

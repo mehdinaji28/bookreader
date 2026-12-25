@@ -16,10 +16,23 @@ def test_context_excludes_target():
     def make(n, text):
         return Paragraph("doc", ("docx", n), text, (Source(1, n, 0, len(text)),))
 
-    a, b, c = make(0, "abcd"), make(1, "target"), make(2, "1234")
-    assert select_context(b, (a, c), 2) == ("cd", "12")
+    a, b, c = make(0, "abcd"), make(1, "A long enough target. " * 4), make(2, "wxyz")
+    assert select_context(b, (a, c), 2) == ("cd", "wx")
     assert select_context(b, (None, b)) == ("", "")
     assert select_context(b, (a, None), 0) == ("", "")
+
+
+def test_short_target_gets_no_context():
+    """A small model translates the neighbours too when the target is only a few words."""
+    from services.paragraph_prompt import select_context
+    from services.paragraphs import Paragraph, Source
+
+    def make(n, text):
+        return Paragraph("doc", ("docx", n), text, (Source(1, n, 0, len(text)),), "heading")
+
+    before, after = make(0, "The paragraph before."), make(2, "The paragraph after.")
+    assert select_context(make(1, "Results"), (before, after)) == ("", "")
+    assert select_context(make(1, "R" * 80), (before, after)) == (before.text, after.text)
 
 
 def test_paragraph_prompt_contract():
@@ -60,7 +73,9 @@ def fake(mock_ollama, *messages):
     return mock_ollama(_handler(generate))
 
 
-def test_translate_whole_paragraph(client, tmp_path, mock_ollama):
+def test_translate_whole_paragraph(client, tmp_path, mock_ollama, monkeypatch):
+    from services import paragraph_prompt
+    monkeypatch.setattr(paragraph_prompt, "MIN_CONTEXT_TARGET", 0)  # The sample sentences are short.
     url, doc = setup_book(client, tmp_path)
     seen = fake(mock_ollama, {"response": "complete", "done": True})
     p = rows(client, url, 2)[0]
@@ -339,3 +354,66 @@ def test_model_choice_and_new_language(client, tmp_path, mock_ollama):
     assert [p["model"] for p in payloads] == ["alpha", "beta", "beta"]
     assert "German" in payloads[1]["prompt"]
     assert rows(client, url)[0]["model"] == "beta"
+
+
+def marker_book(client, tmp_path):
+    from pdf_fixtures import draw_pdf
+
+    def draw(page):
+        page.insert_text((40, 100), "The first paragraph is here.", fontsize=12)
+        page.insert_text((40, 180), "26", fontsize=12)
+        page.insert_text((40, 260), "The last paragraph has a note.", fontsize=12)
+        page.insert_text((40 + 0.1 + _width("The last paragraph has a note."), 253), "9", fontsize=8)
+
+    key, doc = upload(client, draw_pdf(tmp_path, draw))
+    return f"/api/document/{key}", doc
+
+
+def _width(text):
+    import fitz
+    return fitz.get_text_length(text, fontsize=12)
+
+
+def test_text_without_letters_is_not_translated(client, tmp_path, mock_ollama):
+    from services.progress import translation_progress
+    url, doc = marker_book(client, tmp_path)
+    assert [r["translatable"] for r in rows(client, url)] == [True, False, True]
+    seen = fake(mock_ollama, {"response": "ترجمه", "done": True})
+    assert stream(client, url, page=1)[-1]["type"] == "done"
+    prompts = [json.loads(r.content)["prompt"] for r in seen if r.url.path == "/api/generate"]
+    assert len(prompts) == 2 and not any('"target": "26"' in prompt for prompt in prompts)
+    assert translation_progress(doc["paragraph_index"], doc["paragraphs"].repo, "fa")[:2] == (2, 2)
+
+
+def test_kept_marker_is_not_repeated(client, tmp_path, mock_ollama):
+    url, _ = marker_book(client, tmp_path)
+    row = rows(client, url)[2]
+    fake(mock_ollama, {"response": "یادداشت⁹ دارد.", "done": True})
+    assert stream(client, url, paragraph_id=row["paragraph_id"])[-2]["entry"]["text"] == "یادداشت⁹ دارد."
+
+
+@pytest.mark.parametrize("answer", ["یادداشت دارد.", "یادداشت دارد. [9]", "یادداشت دارد.9"])
+def test_missing_marker_is_restored(client, tmp_path, mock_ollama, answer):
+    url, _ = marker_book(client, tmp_path)
+    row = rows(client, url)[2]
+    assert row["source"].endswith("note.⁹")
+    fake(mock_ollama, {"response": answer, "done": True})
+    events = stream(client, url, paragraph_id=row["paragraph_id"])
+    assert events[-2]["entry"]["text"] == "یادداشت دارد.⁹"
+
+
+def test_edited_text_is_untouched(client, tmp_path, mock_ollama):
+    url, _ = marker_book(client, tmp_path)
+    fake(mock_ollama, {"response": "یادداشت دارد.⁹", "done": True})
+    row = rows(client, url)[2]
+    stream(client, url, paragraph_id=row["paragraph_id"])
+    path = url + "/paragraphs/" + row["paragraph_id"] + "/versions"
+    revision = rows(client, url)[2]["revision"]
+    refined = {"action": "refine", "revision": revision}
+    fake(mock_ollama, {"response": "یک یادداشت دارد.", "done": True})
+    entry = client.post(path, json=refined).json()
+    assert entry["text"] == "یک یادداشت دارد.⁹"
+    entry = client.post(path, json={"action": "edit", "revision": entry["revision"], "text": "متن من"}).json()
+    assert entry["text"] == "متن من"
+    entry = client.post(path, json={"action": "refine", "revision": entry["revision"]}).json()
+    assert entry["text"] == "یک یادداشت دارد."

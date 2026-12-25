@@ -3,8 +3,9 @@ from . import pdf_service
 from .paragraphs import Paragraph, Source, VirtualPages, STRUCTURE_VERSION
 
 # Version 3 groups PDF table cells under one physical address.
+# Version 4 reads coloured tables without rules and joins note markers to their word.
 # DOCX and EPUB retain their original identities.
-PDF_STRUCTURE_VERSION = 3
+PDF_STRUCTURE_VERSION = 4
 
 
 def _source(page, block):

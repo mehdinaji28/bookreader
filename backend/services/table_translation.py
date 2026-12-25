@@ -3,6 +3,7 @@ import json
 import re
 
 from . import ollama_service as ollama
+from .markers import restore_markers
 from .paragraphs import QUANTITY, text_cells
 from .translation_repository import Version
 
@@ -47,6 +48,7 @@ def validate_cells(raw, source):
         if not isinstance(value, str) or not value.strip():
             errors.append((key, "پاسخ سلول خالی، تکراری یا نامعتبر است"))
             continue
+        value = restore_markers(original, value)
         if (any(c.isalpha() for c in QUANTITY.sub("", original))
                 and not any(c.isalpha() for c in QUANTITY.sub("", value))):
             errors.append((key, "مدل متن سلول را حذف کرد"))

@@ -2,10 +2,13 @@
 import json
 
 PROMPT_VERSION = "paragraph-v1"
+# Measured with qwen3:4b-instruct: with context, targets under about 60 characters often
+# came back with a neighbour translated after them. Without context none did.
+MIN_CONTEXT_TARGET = 80
 
 
 def select_context(target, neighbors, max_chars=350):
-    if max_chars <= 0:
+    if max_chars <= 0 or len(target.text) < MIN_CONTEXT_TARGET:
         return "", ""
 
     def usable(p):

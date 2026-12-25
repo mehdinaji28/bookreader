@@ -4,7 +4,12 @@ from collections import Counter
 from itertools import groupby
 import logging
 
+import fitz
+
 from .pdf_structure import PDFBlock
+
+EDGE = 3  # Points between two edges that are drawn as one.
+INSET = 4  # Cell text starts inside its cell. A note starts at the table's edge.
 
 
 def _inside(line, box):
@@ -45,8 +50,225 @@ def _spans(table, xs, ys):
     return spans
 
 
-def _ruled(source, lines):
-    if not lines or not source.get_drawings():
+def _fill_bands(drawings, page):
+    """Runs of touching coloured cells that share a top and a bottom edge."""
+    area = fitz.Rect(0, 0, page.width, page.height)
+    rows = []
+    for item in drawings:
+        fill = item.get("fill")
+        if "f" not in item["type"] or not fill or min(fill) >= .995:
+            continue
+        box = item["rect"] & area
+        if box.is_empty or box.height <= 10 or box.width <= 10:
+            continue
+        for row in rows:
+            if abs(row[0].y0 - box.y0) <= EDGE and abs(row[0].y1 - box.y1) <= EDGE:
+                row.append(box)
+                break
+        else:
+            rows.append([box])
+    bands = []
+    for row in rows:
+        run = []
+        for box in sorted(row, key=lambda b: (b.x0, b.x1)):
+            if run and abs(box.x0 - run[-1].x0) <= EDGE and abs(box.x1 - run[-1].x1) <= EDGE:
+                continue  # The same cell painted twice.
+            if run and abs(box.x0 - run[-1].x1) > EDGE:
+                bands.append(run)
+                run = []
+            run.append(box)
+        bands.append(run)
+    # One coloured box is a callout. Only touching cells reveal columns.
+    return sorted((band for band in bands if len(band) >= 2), key=lambda b: (b[0].y0, b[0].x0))
+
+
+def _edges(bands):
+    xs = []
+    for x in sorted(x for band in bands for box in band for x in (box.x0, box.x1)):
+        if not xs or x - xs[-1] > EDGE:
+            xs.append(x)
+    return xs
+
+
+def _column(line, xs):
+    """The column that holds a whole line, or None when it crosses an edge."""
+    for i, (left, right) in enumerate(zip(xs, xs[1:])):
+        if left - EDGE <= line.bbox[0] < right - EDGE and line.bbox[2] <= right + EDGE + 1:
+            return i
+    return None
+
+
+def _stretches(lines, limit):
+    """Split lines wherever a blank strip across the whole width is taller than the limit."""
+    group, bottom = [], None
+    for line in sorted(lines, key=lambda ln: ln.bbox[1]):
+        if group and line.bbox[1] - bottom > limit:
+            yield group
+            group, bottom = [], None
+        group.append(line)
+        bottom = max(line.bbox[3], bottom or line.bbox[3])
+    if group:
+        yield group
+
+
+def _white_row(between, top, bottom, xs, size):
+    """Whether the space between two bands is one white row of the same table."""
+    if not between:
+        return False
+    # A caption between two tables starts at the edge, crosses columns or is smaller.
+    if any(_column(line, xs) is None or line.bbox[0] - xs[0] < INSET
+           or line.font_size < .7 * size for line in between):
+        return False
+    limit = 2.2 * size
+    y0, y1 = min(ln.bbox[1] for ln in between), max(ln.bbox[3] for ln in between)
+    # Blank lines inside a cell are fine. Two tables have the blank strip at their edges.
+    return y0 - top <= limit and bottom - y1 <= limit
+
+
+def _outside_row(lines, edge, xs, size, limit, *, up=False):
+    """Follow aligned text beyond the first or last band. Notes and captions end it."""
+    taken = []
+    order = sorted(lines, key=lambda ln: -ln.bbox[3] if up else ln.bbox[1])
+    for line in order:
+        gap = edge - line.bbox[3] if up else line.bbox[1] - edge
+        if (gap > limit * size or line.font_size < .85 * size or _column(line, xs) is None
+                or line.bbox[0] - xs[0] < INSET):
+            break
+        taken.append(line)
+        edge = min(edge, line.bbox[1]) if up else max(edge, line.bbox[3])
+    return taken
+
+
+def _filled(lines, xs):
+    return len({_column(line, xs) for line in lines})
+
+
+def _shaded_spans(rows, bands, grid, xs, lines, size):
+    spans = {}
+    for r, band in enumerate(bands):
+        if not band:
+            continue
+        for box in band:
+            cols = [c for c, (a, b) in enumerate(zip(xs, xs[1:]))
+                    if box.x0 - EDGE <= a and b <= box.x1 + EDGE]
+            if len(cols) > 1 and not any(grid[r][c] for c in cols[1:]):
+                spans[f"r{r}c{cols[0]}"] = (1, len(cols))
+                spans.update({f"r{r}c{c}": (0, 0) for c in cols[1:]})
+        if r == 0 or bands[r - 1]:
+            continue
+        # A cell left white inside a coloured row can belong to the white row above it.
+        for c, (a, b) in enumerate(zip(xs, xs[1:])):
+            middle = (a + b) / 2
+            if any(box.x0 <= middle <= box.x1 for box in band) or not grid[r - 1][c]:
+                continue
+            own = [ln for ln in lines if _column(ln, xs) == c]
+            above = [ln.bbox[3] for ln in own if rows[r - 1][0] <= _middle(ln) < rows[r - 1][1]]
+            below = [ln.bbox[1] for ln in own if rows[r][0] <= _middle(ln) < rows[r][1]]
+            if below and min(below) - max(above, default=0) > .5 * size:
+                continue
+            grid[r - 1][c] = "\n".join(filter(None, (grid[r - 1][c], grid[r][c])))
+            grid[r][c] = ""
+            spans[f"r{r - 1}c{c}"] = (2, 1)
+            spans[f"r{r}c{c}"] = (0, 0)
+    return spans
+
+
+def _middle(line):
+    return (line.bbox[1] + line.bbox[3]) / 2
+
+
+def _has_column_rules(drawings, xs, top, bottom):
+    """Drawn vertical lines inside the grid describe it better than its colours."""
+    def vertical(x, y0, y1):
+        return (min(bottom, max(y0, y1)) - max(top, min(y0, y1)) > 10
+                and any(abs(x - edge) <= EDGE for edge in xs[1:-1]))
+
+    for item in drawings:
+        for part in item["items"]:
+            if part[0] == "l" and "s" in item["type"]:
+                a, b = part[1], part[2]
+                if abs(a.x - b.x) < 1 and vertical(a.x, a.y, b.y):
+                    return True
+            elif part[0] == "re":
+                box = part[1]
+                if "s" in item["type"]:
+                    if any(vertical(x, box.y0, box.y1) for x in (box.x0, box.x1)):
+                        return True
+                elif box.width <= 2 and vertical(box.x0, box.y0, box.y1):
+                    return True
+    return False
+
+
+def _shaded(drawings, page, lines):
+    """Tables drawn only with background colour, usually on every other row."""
+    pending = _fill_bands(drawings, page)
+    while pending:
+        group = [pending.pop(0)]
+        xs = _edges(group)
+        rows = [(group[0][0].y0, group[0][0].y1)]
+        bands = [group[0]]
+        inside = [ln for ln in lines if rows[0][0] <= _middle(ln) < rows[0][1]
+                  and xs[0] - EDGE <= ln.bbox[0] <= xs[-1]]
+        if not inside:
+            continue
+        size = Counter(round(ln.font_size, 1) for ln in inside).most_common(1)[0][0]
+        for band in list(pending):
+            shared = _edges([band])
+            if sum(any(abs(x - y) <= EDGE for y in xs) for x in shared) < 2:
+                continue
+            top, bottom = rows[-1][1], band[0].y0
+            if bottom < top - EDGE:
+                continue
+            merged = _edges(group + [band])
+            between = [ln for ln in lines if top <= _middle(ln) < bottom
+                       and ln.bbox[2] > merged[0] and ln.bbox[0] < merged[-1]]
+            if bottom - top > size and not _white_row(between, top, bottom, merged, size):
+                break
+            if bottom - top > size:
+                rows.append((top, bottom))
+                bands.append(None)
+            rows.append((max(top, bottom) if bottom - top > size else top, band[0].y1))
+            bands.append(band)
+            group.append(band)
+            pending.remove(band)
+            xs = merged
+        near = [ln for ln in lines if ln.bbox[2] > xs[0] and ln.bbox[0] < xs[-1]]
+        single = len(group) == 1
+        above = _outside_row([ln for ln in near if _middle(ln) < rows[0][0]],
+                             rows[0][0], xs, size, 1.6, up=True)
+        if not single and _filled(above, xs) >= 2:
+            rows.insert(0, (min(ln.bbox[1] for ln in above) - 2, rows[0][0]))
+            bands.insert(0, None)
+        below = _outside_row([ln for ln in near if _middle(ln) >= rows[-1][1]],
+                             rows[-1][1], xs, size, 3.2 if single else 1.6)
+        parts = [below]
+        if single and below:
+            # Only the header is coloured: blank strips are the remaining evidence.
+            parts = list(_stretches(below, .9 * size))
+            if len(parts) == 1:
+                parts = list(_baselines(below))
+            while parts and _filled(parts[-1], xs) < 2:
+                parts.pop()
+        for i, part in enumerate(parts):
+            if part and _filled(part, xs) >= (1 if single else 2):
+                end = (parts[i + 1][0].bbox[1] if i + 1 < len(parts)
+                       else max(ln.bbox[3] for ln in part) + 2)
+                rows.append((rows[-1][1], end))
+                bands.append(None)
+        bounds = (xs[0], rows[0][0], xs[-1], rows[-1][1])
+        members = [ln for ln in lines if bounds[1] <= _middle(ln) < bounds[3]
+                   and xs[0] - EDGE <= ln.bbox[0] < xs[-1]]
+        grid = _grid_from_lines(members, xs[:-1], [top for top, _ in rows])
+        if sum(sum(map(bool, row)) >= 2 for row in grid) < 2:
+            continue
+        if _has_column_rules(drawings, xs, bounds[1], bounds[3]):
+            continue
+        spans = _shaded_spans(rows, bands, grid, xs, members, size)
+        yield members, bounds, grid, spans, single
+
+
+def _ruled(source, drawings, lines):
+    if not lines or not drawings:
         return
     for table in source.find_tables(strategy="lines").tables:
         if table.row_count < 2 or table.col_count < 2:
@@ -65,9 +287,19 @@ def _ruled(source, lines):
         extracted = Counter(c for row in grid for value in row for c in value or "" if not c.isspace())
         if (original == extracted and len(grid) == len(ys)
                 and all(len(row) == len(xs) for row in grid)):
-            yield members, bounds, grid, _spans(table, xs, ys), False
+            exact = True
         elif xs and ys:
-            yield members, bounds, _grid_from_lines(members, xs, ys), {}, True
+            grid = _grid_from_lines(members, xs, ys)
+            exact = False
+        else:
+            continue
+        if not _has_column_rules(drawings, [*xs, bounds[2]], bounds[1], bounds[3]):
+            # Highlighted words in a code listing leave coloured boxes in few rows.
+            full = [sum(bool((value or "").strip()) for value in row) for row in grid]
+            shared = sum(n >= 2 for n in full)
+            if 2 * shared < len(full) or (2 * shared == len(full) and full[0] < len(xs)):
+                continue
+        yield members, bounds, grid, _spans(table, xs, ys) if exact else {}, not exact
 
 
 def _baselines(lines):
@@ -168,6 +400,10 @@ def group_tables(source, page):
     def register(members, bounds, cells, spans, estimated):
         if any(id(line) in owners for line in members):
             return
+        # Boxes around code, notes and figures also look like a grid, but no two of
+        # their cells share a row.
+        if not any(sum(bool((value or "").strip()) for value in row) >= 2 for row in cells or ()):
+            return
         table = PDFBlock(members, "table", bounds, cells, spans, estimated)
         if cells:
             table.clean_text = "\n".join("\t".join(value or "" for value in row) for row in cells)
@@ -176,7 +412,10 @@ def group_tables(source, page):
         tables.append(table)
 
     try:
-        for candidate in _ruled(source, lines):
+        drawings = source.get_drawings() if lines else []
+        for candidate in _shaded(drawings, page, lines):
+            register(*candidate)
+        for candidate in _ruled(source, drawings, lines):
             register(*candidate)
     except Exception:
         # Malformed vector paths must not prevent reading the rest of a page.

@@ -15,3 +15,40 @@ def make_pdf(tmp_path, pages, name="book.pdf", *, heights=None):
                 page.insert_image((30, 30, 100, 100), pixmap=pix)
         doc.save(path)
     return path
+
+
+SHADE = (.93, .95, .96)
+
+
+def shaded_table(page, top=100, rows=None, xs=(50, 180, 330, 540), *, size=12, shade=None, skip=()):
+    """Draw a table marked only by background colour: no rules, white rows between bands.
+
+    `rows` holds cells as lists of lines. `skip` lists (row, column) cells without a fill.
+    """
+    rows = rows or [
+        [["Category"], ["Old way"], ["New way"]],
+        [["Modeling", "and training"], ["Needs skill", "to train", "a model"], ["Skill is", "optional"]],
+        [["Dataset"], ["More about", "features"], ["Less about", "features"]],
+        [["Speed", "tuning"], ["Useful"], ["Very useful"]],
+    ]
+    shade = {0, 2} if shade is None else shade
+    y = top
+    for r, row in enumerate(rows):
+        bottom = y + 20 + 20 * max(map(len, row))
+        for c, lines in enumerate(row):
+            if r in shade and (r, c) not in skip:
+                page.draw_rect((xs[c], y, xs[c + 1], bottom), color=None, fill=SHADE)
+        for c, lines in enumerate(row):
+            for i, text in enumerate(lines):
+                page.insert_text((xs[c] + 7, y + 24 + 20 * i), text, fontsize=size,
+                                 fontname="hebo" if r == 0 else "helv")
+        y = bottom
+    return y
+
+
+def draw_pdf(tmp_path, draw, name="drawn.pdf"):
+    path = tmp_path / name
+    with fitz.open() as doc:
+        draw(doc.new_page(width=600, height=800))
+        doc.save(path)
+    return path
