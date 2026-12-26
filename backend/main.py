@@ -202,6 +202,7 @@ async def _attach(doc_id, copy_id, save_path, ext, saved, filename):
         index.close()
         raise
     repository = SQLiteRepository(storage)
+    glossary = Glossary(storage)
     reader = ReadingProgress(index)
     shared = next((doc["translation_manager"].group for doc in documents.values()
                    if doc["storage"] == storage), None)
@@ -210,11 +211,11 @@ async def _attach(doc_id, copy_id, save_path, ext, saved, filename):
         "book_id": storage.book_id,
         "copy_id": copy_id,
         "storage": storage,
-        "glossary": Glossary(storage),
+        "glossary": glossary,
         "translations": repository,
         "translation_manager": manager,
         "reader": reader,
-        "paragraphs": ParagraphTranslation(index, manager),
+        "paragraphs": ParagraphTranslation(index, manager, glossary),
         "document_fingerprint": saved,
         "paragraph_index": index,
         "path": str(save_path),
@@ -471,6 +472,16 @@ async def read_terms(doc_id: str, target_lang: str = "fa"):
     _known_language(target_lang)
     try:
         return {"terms": await run_in_threadpool(glossary.read, target_lang)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/api/document/{doc_id}/terms/mismatches")
+async def read_mismatches(doc_id: str, target_lang: str = "fa"):
+    glossary = _session(doc_id)["glossary"]
+    _known_language(target_lang)
+    try:
+        return {"mismatches": await run_in_threadpool(glossary.mismatches, target_lang)}
     except ValueError as exc:
         raise HTTPException(404, str(exc))
 

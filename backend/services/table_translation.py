@@ -4,6 +4,7 @@ import json
 import re
 
 from . import ollama_service as ollama
+from .glossary import select_cell_terms
 from .markers import restore_markers, spelled
 from .paragraphs import QUANTITY, has_letters, has_words, text_cells
 from .translation_repository import Version
@@ -105,8 +106,15 @@ def _repair_inputs(source):
     return fragments, templates
 
 
-async def translate_table(grid, language, model, background):
+def _same_numbers(term):
+    # A cell is refused when its numbers change, so such a translation could never be saved.
+    source, target = (Counter(map(_normalize, QUANTITY.findall(text))) for text in (term.source, term.target))
+    return source == target
+
+
+async def translate_table(grid, language, model, background, terms=()):
     model = await ollama._resolve_model(model)
+    terms = list(filter(_same_numbers, terms))
 
     async def batch(items, *, repair=True):
         source = dict(items)
@@ -114,6 +122,7 @@ async def translate_table(grid, language, model, background):
         parts = [part async for part in ollama.stream_translate(
             json.dumps(source, ensure_ascii=False), language, model,
             usage=usage, background=background, table_keys=list(source),
+            glossary=select_cell_terms(source.values(), terms),
         )]
         # Only retry smaller groups if the model actually hit its output limit.
         if usage.done_reason == "length" and len(items) > 1:

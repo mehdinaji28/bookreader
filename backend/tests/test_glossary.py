@@ -816,3 +816,151 @@ def test_suggest_dropped_request_frees_the_model(client, tmp_path, mock_ollama, 
         return await asyncio.wait_for(ollama_service.chat_with_context("Hello", "?"), 2)
 
     assert asyncio.run(asyncio.wait_for(run(), 10)) == "پاسخ کامل مدل."
+
+
+# ─── Task 10: translated paragraphs without the approved translation ───
+
+def mismatches(client, url, language="fa"):
+    response = client.get(url + "/terms/mismatches", params={"target_lang": language})
+    assert response.status_code == 200, response.text
+    return {int(k): v for k, v in response.json()["mismatches"].items()}
+
+
+def translate(doc, paragraph, text, language="fa", kind="raw", cells=None):
+    repo = doc["paragraphs"].repo
+    key = TranslationKey.for_paragraph(paragraph, language)
+    return repo.save(key, Version(text, kind, cells=cells), expected=repo.read(key).revision)
+
+
+@pytest.mark.parametrize("target, translated, missing", [
+    ("پیش‌نویس کاری", "این پیش‌نویس کاری است.", False),
+    ("پیش‌نویس کاری", "این پیش نویس کاری است.", False),  # a space for the half-space
+    ("پیش‌نویس کاری", "این پیشنویس‌ کاری‌ها را دید.", False),  # joined, and in the plural
+    ("پیش نویس کاری", "این پیش‌نویسِ کاریِ اوست.", False),  # vowel signs
+    ("نسخهٔ اوّل", "نسخه اول را دید.", False),
+    ("کتاب یکی", "كتاب يكي بود.", False),  # Arabic keyboard
+    ("GPT ۴", "مدل gpt 4 آمد.", False),
+    ("پیش‌نویس کاری", "این نسخهٔ کاری است.", True),
+    ("تاب", "این کتاب است.", True),  # inside another word
+    ("تاب", "و «تاب» خورد.", False),
+    ("تاب", "این بی‌تاب است.", False),
+], ids=range(11))
+def test_mismatch_ignores_the_way_of_writing(target, translated, missing):
+    from services.glossary import has_translation
+    assert has_translation(translated, target, "fa") is not missing
+
+
+@pytest.mark.parametrize("translated, found", [
+    ("فتح النافذة بهدوء", True), ("نظر من نافذة", True), ("وبالنافذة أيضا", True), ("للنافذة ضوء", True),
+    ("فتح الباب", False)])
+def test_mismatch_accepts_the_arabic_article(translated, found):
+    from services.glossary import has_translation
+    assert has_translation(translated, "نافذة", "ar") is found
+
+
+def test_mismatch_lists_translated_paragraphs_of_approved_terms(client, tmp_path):
+    lines = ["The lamp was lit.", "A second lamp was not.", "Nobody saw the lamps.", "The harbour slept."]
+    key, doc = upload(client, make_pdf(tmp_path, [[(40, 100, a), (40, 400, b)] for a, b in zip(lines[::2], lines[1::2])]))
+    url = f"/api/document/{key}"
+    assert mismatches(client, url) == {}
+    lamp = add(client, url, "lamp", "چراغ").json()
+    harbour = add(client, url, "harbour", "بندر").json()
+    insert(doc, "lit", target="روشن")  # not approved
+    first, second = doc["paragraph_index"].page(1)
+    third, fourth = doc["paragraph_index"].page(2)
+    assert mismatches(client, url) == {}  # nothing is translated yet
+    translate(doc, first, "فانوس روشن بود.")
+    translate(doc, second, "چراغ دوم خاموش بود.")
+    translate(doc, third, "کسی فانوس‌ها را ندید.", kind="edited")
+    translate(doc, fourth, "Der Hafen schlief.", language="de")
+    assert mismatches(client, url) == {lamp["id"]: {"count": 2, "places": [
+        {"paragraph_id": first.paragraph_id, "page": 1, "text": "فانوس روشن بود."},
+        {"paragraph_id": third.paragraph_id, "page": 2, "text": "کسی فانوس‌ها را ندید."}]}}
+    assert mismatches(client, url, "de") == {}
+    # Translating again, editing the text and changing the term all count at once.
+    translate(doc, first, "چراغ روشن بود.")
+    assert [p["page"] for p in mismatches(client, url)[lamp["id"]]["places"]] == [2]
+    lamp = change(client, url, lamp, "save", target="فانوس").json()
+    assert mismatches(client, url)[lamp["id"]]["count"] == 2
+    change(client, url, lamp, "reject")
+    assert mismatches(client, url) == {}
+    translate(doc, fourth, "لنگرگاه خواب بود.")
+    assert list(mismatches(client, url)) == [harbour["id"]]
+
+
+def test_mismatch_keeps_the_longer_term_apart(client, tmp_path):
+    key, doc = upload(client, make_pdf(tmp_path, [[(40, 100, "The working draft was lost.")]]))
+    url = f"/api/document/{key}"
+    add(client, url, "draft", "طرح")
+    longer = add(client, url, "working draft", "پیش‌نویس کاری").json()
+    p, = doc["paragraph_index"].page(1)
+    translate(doc, p, "پیش‌نویس کاری گم شد.")
+    assert mismatches(client, url) == {}
+    translate(doc, p, "نسخهٔ کاری گم شد.")
+    assert list(mismatches(client, url)) == [longer["id"]]
+
+
+def test_mismatch_in_a_table_is_checked_cell_by_cell(client, tmp_path):
+    rows_ = [[["Category"], ["Old way"], ["New way"]], [["Speed"], ["Lamp oil"], ["Needs skill"]],
+             [["Dataset"], ["More about"], ["Less about"]], [["Tuning"], ["Useful"], ["Very useful"]]]
+    key, doc = upload(client, draw_pdf(tmp_path, lambda page: shaded_table(page, rows=rows_)))
+    url = f"/api/document/{key}"
+    p, = doc["paragraph_index"].page(1)
+    assert p.kind == "table"
+    lamp = add(client, url, "lamp oil", "روغن چراغ").json()
+    add(client, url, "way Speed", "x")  # only across two cells
+
+    def grid(cell):
+        return tuple(tuple(cell if (r, c) == (1, 1) else "متن" for c in range(3)) for r in range(4))
+
+    translate(doc, p, "روغن چراغ", cells=grid("روغن چراغ"))
+    assert mismatches(client, url) == {}
+    translate(doc, p, "روغن چراغ", cells=grid("نفت"))
+    assert mismatches(client, url)[lamp["id"]]["count"] == 1
+
+
+def test_mismatch_of_a_deleted_book_and_an_unknown_language(client, tmp_path):
+    url, _ = setup_book(client, tmp_path)
+    assert client.get(url + "/terms/mismatches", params={"target_lang": "xx"}).status_code == 422
+    client.delete(url)
+    assert client.get(url + "/terms/mismatches").status_code == 404
+
+
+def test_mismatch_of_a_whole_book_is_fast(client, tmp_path):
+    """5000 translated paragraphs and 150 approved terms, and a long list is cut short."""
+    import time
+    from db.models import Page, Piece, StoredParagraph, Translation
+    url, doc = setup_book(client, tmp_path)
+    sid = doc["storage"].structure_id
+    rng = random.Random(7)
+    words = ["".join(rng.choices("abcdefghijklmnop", k=6)) for _ in range(400)]
+    names = [" ".join(rng.sample(words, 2)) for _ in range(149)]
+    expected = 0
+    with main.app.state.db.session(write=True) as session:
+        session.add_all(Page(structure_id=sid, page=n, indexed=True) for n in range(10, 510))
+        session.flush()
+        for i in range(5000):
+            lamp, right = rng.random() < .1, rng.random() < .5
+            text = " ".join(rng.choices(words, k=60)) + (" the lamp." if lamp else ".")
+            pid = f"p{i}"
+            session.add(StoredParagraph(paragraph_id=pid, structure_id=sid, anchor=[], content_hash="x", text=text,
+                                        kind="paragraph", translatable=True))
+            session.add(Translation(paragraph_id=pid, target_language="fa", revision=1, state="completed", kind="raw",
+                                    text="کلمه " * 60 + ("چراغ" if right else "")))
+            expected += lamp and not right
+        session.flush()
+        session.add_all(Piece(paragraph_id=f"p{i}", ordinal=0, structure_id=sid, page=10 + i // 10, block=i % 10,
+                              start=0, end=1) for i in range(5000))
+    for name in names:
+        insert(doc, name, target="معادل", state="approved")
+    lamp = add(client, url, "lamp", "چراغ").json()
+    times = []
+    for _ in range(3):  # the best of three: another test may be using the processor
+        started = time.perf_counter()
+        result = mismatches(client, url)[lamp["id"]]
+        times.append(time.perf_counter() - started)
+    assert result["count"] == expected > 100
+    pages = [p["page"] for p in result["places"]]
+    assert len(pages) == 50 and pages == sorted(pages)
+    assert all(len(p["text"]) <= 200 for p in result["places"])
+    assert min(times) < 1, times

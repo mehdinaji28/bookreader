@@ -90,10 +90,10 @@ def term_pattern(source):
 
 
 @lru_cache(maxsize=2048)
-def _stem(source):
+def _stems(source):
     """Letters that every form of the term holds. Checking them first is much faster."""
-    word = re.match(r"\w*", source.casefold()).group()
-    return word[:-1] if " " not in source and word.endswith("y") else word
+    words = re.findall(r"\w+", source.casefold()) or [""]
+    return (*words[:-1], words[-1].removesuffix("y"))
 
 
 def longest_first(sources):
@@ -106,7 +106,7 @@ def find_terms(text, sources):
     taken, found = [], {}
     folded = text.casefold()
     for source in longest_first(sources):
-        if _stem(source) not in folded:
+        if not all(stem in folded for stem in _stems(source)):
             continue
         for match in term_pattern(source).finditer(text):
             start, end = match.span()
@@ -116,11 +116,63 @@ def find_terms(text, sources):
     return found
 
 
+def _approved(terms):
+    return [(_stems(t.source), t.source, t.target) for t in terms if t.state == "approved" and t.target]
+
+
+def _select(text, approved):
+    folded = text.casefold()
+    likely = {source: target for stems, source, target in approved
+              if stems[0] in folded and all(stem in folded for stem in stems)}
+    found = find_terms(text, likely) if likely else {}
+    return {source: likely[source] for source in sorted(found, key=lambda s: found[s][0])}
+
+
 def select_terms(text, terms):
     """{source: translation} of the approved terms in this text, in reading order."""
-    approved = {t.source: t.target for t in terms if t.state == "approved" and t.target}
-    found = find_terms(text, approved)
-    return {source: approved[source] for source in sorted(found, key=lambda s: found[s][0])}
+    return _select(text, _approved(terms))
+
+
+def select_cell_terms(cells, terms):
+    """The same for the cells of a table: a term never runs from one cell into the next."""
+    approved = _approved(terms)
+    return {source: target for cell in cells for source, target in _select(cell, approved).items()}
+
+
+# ─── Translated paragraphs without the approved translation ──
+
+_LETTERS = str.maketrans("يىكە٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "ییکه01234567890123456789", "ـ")
+_GAP = "[\\s\u200c]"
+
+
+def _bare(text):
+    """Without vowel signs and without the differences between a Persian and an Arabic keyboard."""
+    text = "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
+    return text.translate(_LETTERS).casefold()
+
+
+@lru_cache(maxsize=2048)
+def _translation_pattern(target, language):
+    """The start must be the start of a word. The end is free, for the endings of the language."""
+    letters = [ch for ch in _bare(target) if not re.match(_GAP, ch)]
+    # Arabic writes the article and some short words onto the next one.
+    before = "(?:[وفبکل]{0,2}(?:ال|ل)?)?" if language == "ar" else ""
+    return re.compile(r"(?<!\w)" + before + f"{_GAP}*".join(map(re.escape, letters)))
+
+
+def has_translation(text, target, language):
+    return bool(_translation_pattern(target, language).search(_bare(text)))
+
+
+def missing_terms(paragraphs, terms, language):
+    """For each paragraph, the approved terms in it whose translation is not in its translation.
+
+    A paragraph is a list of (source, translation) pairs: one, or one for each cell of a table.
+    """
+    approved = _approved(terms)
+    for pairs in paragraphs:
+        yield {source for text, translated in pairs for source, target in _select(text, approved).items()
+               if not has_translation(translated, target, language)}
 
 
 # ─── Finding the terms of a book, without a model ────────────

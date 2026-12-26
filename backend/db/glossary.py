@@ -3,15 +3,18 @@ from dataclasses import dataclass, fields
 
 from sqlalchemy import select
 
-from services.glossary import Term, TermConflict, clean_source, clean_target, term_key
+from services.glossary import Term, TermConflict, clean_source, clean_target, missing_terms, term_key
 from .documents import DocumentStore
-from .models import Structure, Term as Row
+from .models import Piece, StoredParagraph, Structure, Term as Row, Translation
 
 DUPLICATE = "این اصطلاح از قبل در فهرست هست."
 CHANGED = "این اصطلاح در پنجرهٔ دیگری تغییر کرده است."
 NO_TARGET = "برای تأیید، معادل را بنویسید."
 # The most new terms one search puts in the list.
 LIST_LIMIT = 150
+# The most paragraphs shown under one term, and the most text of each.
+PLACES = 50
+PLACE_TEXT = 200
 
 
 def _untouched(row):
@@ -43,6 +46,32 @@ class Glossary:
             rows = session.scalars(self._rows(language).order_by(
                 Row.count.desc().nulls_last(), Row.first_page, Row.id))
             return [_term(row) for row in rows]
+
+    def mismatches(self, language):
+        """{term id: {"count", "places"}} of the translated paragraphs without the approved translation."""
+        approved = [term for term in self.read(language) if term.state == "approved"]
+        if not approved:
+            return {}
+        query = (select(StoredParagraph.paragraph_id, StoredParagraph.text, StoredParagraph.table_json,
+                        Translation.text, Translation.cells, Piece.page)
+                 .join(Translation, Translation.paragraph_id == StoredParagraph.paragraph_id)
+                 .join(Piece, Piece.paragraph_id == StoredParagraph.paragraph_id)
+                 .where(StoredParagraph.structure_id == self.storage.structure_id, Piece.ordinal == 0,
+                        Translation.target_language == language, Translation.text.is_not(None))
+                 .order_by(Piece.page, Piece.block, Piece.start))
+        with self.storage.db.session() as session:
+            rows = session.execute(query).all()
+        ids = {term.source: term.id for term in approved}
+        pairs = [[pair for old, new in zip(table["cells"], cells) for pair in zip(old, new)] if table and cells
+                 else [(source, text)] for _, source, table, text, cells, _ in rows]
+        found = {}
+        for (pid, _, _, text, _, page), names in zip(rows, missing_terms(pairs, approved, language)):
+            for name in names:
+                entry = found.setdefault(ids[name], {"count": 0, "places": []})
+                entry["count"] += 1
+                if len(entry["places"]) < PLACES:
+                    entry["places"].append({"paragraph_id": pid, "page": page, "text": text[:PLACE_TEXT]})
+        return found
 
     def add(self, language, source, target):
         """A term written by the user is approved: they chose its translation."""
