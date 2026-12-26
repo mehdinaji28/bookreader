@@ -1,13 +1,16 @@
 """docs/ideas/book-subject: the reader picks what a book is about, and the model is told."""
+import asyncio
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 import main
 from conftest import TEST_DOCS
+from services import ollama_service
 from services.paragraph_prompt import build_paragraph_prompt
-from services.subjects import SUBJECTS, subject_sentence
+from services.subjects import SUBJECTS, has_acronym, subject_sentence
 from services.translation_repository import TranslationKey, Version
 from test_document_storage import query
 from test_glossary import MODEL, add, insert, old_storage, terms
@@ -184,6 +187,72 @@ def test_prompt_of_a_novel_keeps_the_narrator_out_of_everyday_speech():
     assert subject_sentence("fiction", "Persian (Farsi)", prose=False) == " The book is a novel."
 
 
+RULE = "Copy every acronym unchanged."
+
+
+@pytest.mark.parametrize("prose", [True, False])
+@pytest.mark.parametrize("key", [key for key in SUBJECTS if key != "fiction"])
+def test_prompt_of_a_subject_leaves_names_and_acronyms_out(key, prose):
+    """Without this, gemma4 translated GDP and ETF in the suggestions of a book on economics."""
+    sentence = subject_sentence(key, "Persian (Farsi)", "GDP fell in May.", prose=prose)
+    assert RULE + " Give every other word" in sentence and "\n" not in sentence
+    assert sentence.endswith("except for names and identifiers.")
+
+
+def test_prompt_speaks_of_acronyms_only_where_there_is_one():
+    """The rule alone made gemma4 miss more words of the field: 105 of 160 right, 113 without it."""
+    sentence = subject_sentence("economics", "Persian (Farsi)", "The yield fell in May.")
+    assert sentence == (" The book is about economics and business. Give each word the meaning it has in that "
+                        "field, and write the usual Persian (Farsi) word for it.")
+    assert subject_sentence("fiction", "Persian (Farsi)", "The CIA called.") == subject_sentence(
+        "fiction", "Persian (Farsi)", "They called.")
+    assert subject_sentence(None, "Persian (Farsi)", "GDP") == ""
+
+
+@pytest.mark.parametrize("text", [
+    "GDP fell.", "Two GPUs were idle.", "The GDP's fall", "GPT-4 answered", "COVID-19", "H2O", "an MP3 file",
+    "the U.S. army", "mRNA", "R&D", "TCP/IP", "(ETF)", "a REST API", "GDP\nyield", '{"r0c0": "GDP", "r1c0": "rate"}',
+    "Die DNS ist lang.", "СССР подписал", "UV", "The US GDP fell."])
+def test_prompt_finds_an_acronym(text):
+    assert has_acronym(text)
+
+
+@pytest.mark.parametrize("text", [
+    "", "The yield fell.", "I saw A and B.", "Chapter XIV", "Louis XVI", "CHAPTER ONE", "THE END OF THE WAR",
+    "Dr. Ines Calloway", "McDonald", "a 3D model", "تولید ناخالص", "国内生产总值", '{"r0c0": "Rate", "r1c0": "12"}'])
+def test_prompt_takes_no_ordinary_text_for_an_acronym(text):
+    assert not has_acronym(text)
+
+
+@pytest.mark.parametrize("sentence, expected", [("GDP fell in May.", True), ("The yield fell in May.", False)])
+def test_prompt_of_every_kind_looks_for_acronyms_in_its_own_text(mock_ollama, sentence, expected):
+    """The example of a term, the paragraphs around the text and the draft do not count."""
+    sent = []
+
+    def handler(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": MODEL}]})
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={"capabilities": []})
+        sent.append(json.loads(request.content)["prompt"])
+        return httpx.Response(200, json={"response": "{}", "done": True, "done_reason": "stop"})
+
+    mock_ollama(handler)
+    term = sentence.split(" ")[0] if expected else "yield"
+
+    async def ask():
+        await ollama_service.refine_translation(sentence, "پیش‌نویس UN", "fa", MODEL, subject="economics")
+        await ollama_service.suggest_translations({"t0": {"term": term, "example": "The IMF said so."}}, "fa", MODEL,
+                                                  subject="economics")
+        for more in ({"paragraph": True, "prev_context": "The IMF spoke."}, {"table_keys": ["r0c0"]}):
+            text = json.dumps({"r0c0": sentence}) if "table_keys" in more else sentence
+            async for _ in ollama_service.stream_translate(text, "fa", MODEL, subject="economics", **more):
+                pass
+
+    asyncio.run(ask())
+    assert [RULE in prompt for prompt in sent] == [expected] * 4
+
+
 def test_prompt_with_an_unknown_subject_is_an_error():
     with pytest.raises(ValueError, match="دوباره انتخاب"):
         build_paragraph_prompt("Hello.", "fa", subject="astrology")
@@ -335,6 +404,138 @@ def test_translation_draft_with_an_unreadable_subject_is_an_error(client, stoppe
     with main.app.state.db.session(write=True) as session:
         session.execute(text("update translations set attempt = json_set(attempt, '$.subject', 5)"))
     assert client.get(f"{url}/page/1/paragraphs").status_code == 503
+
+
+# Going on with a whole page: a draft that no longer fits is translated from the start.
+
+@pytest.fixture
+def half(client, book, model):
+    """A page that stopped in its first paragraph, made with the subject `history`."""
+    url, doc = book
+    pick(client, url, "history")
+    model[1][:] = [CUT, DONE]
+    assert stream(client, url, page=1)[-1]["type"] == "error"
+    assert [(r["state"], r["partial"]) for r in rows(client, url)] == [("failed", HALF), ("pending", "")]
+    model[0].clear()
+    return url, doc
+
+
+HALF = "نیمهٔ اول "
+
+
+def resume_page(client, url):
+    return stream(client, url, page=1, action="resume")[-1]
+
+
+def sent_fields(body):
+    return json.loads(body["prompt"].split("\n")[1])
+
+
+@pytest.mark.parametrize("change, new", [
+    (lambda c, url: pick(c, url, "psychology"), "psychology"),
+    (lambda c, url: pick(c, url, None), None),
+    (lambda c, url: add(c, url, "drift score", "امتیاز رانش"), "history"),
+])
+def test_page_resume_starts_a_draft_that_no_longer_fits_over(client, half, model, change, new):
+    url, _ = half
+    change(client, url)
+    assert resume_page(client, url)["type"] == "done"
+    assert [said(b) for b in model[0]] == [[new] if new else []] * 2
+    assert [sent_fields(b)["target"] for b in model[0]] == [PROSE, OTHER]
+    assert not any("already_translated" in sent_fields(b) for b in model[0])
+    assert [(r["text"], r["partial"]) for r in rows(client, url)] == [("پایان.", "")] * 2
+
+
+def test_page_resume_goes_on_with_a_draft_that_still_fits(client, half, model):
+    url, _ = half
+    add(client, url, "lamp", "چراغ")  # only the second paragraph has it
+    assert resume_page(client, url)["type"] == "done"
+    assert "already_translated" in sent_fields(model[0][0])
+    assert [r["text"] for r in rows(client, url)] == [HALF + "پایان.", "پایان."]
+
+
+@pytest.mark.parametrize("change, word", [
+    (lambda c, url: pick(c, url, "psychology"), "موضوع"),
+    (lambda c, url: add(c, url, "drift score", "امتیاز رانش"), "واژه‌نامه"),
+])
+def test_page_resume_of_one_paragraph_still_asks_first(client, half, model, change, word):
+    url, _ = half
+    change(client, url)
+    row = rows(client, url)[0]
+    event = stream(client, url, paragraph_id=row["paragraph_id"], action="resume",
+                   expected_revisions=page_revisions(client, url))[-1]
+    assert event["type"] == "error" and "از اول" in event["message"] and word in event["message"]
+    assert not model[0] and rows(client, url)[0]["partial"] == HALF
+
+
+def test_page_resume_that_fails_before_a_word_keeps_the_old_draft(client, half, model):
+    """The draft is replaced by new text, never by nothing. The next try starts over again."""
+    url, _ = half
+    pick(client, url, "ai")
+    model[1][:] = [{"error": "out of memory"}, DONE]
+    event = resume_page(client, url)
+    assert event["type"] == "error" and "out of memory" in event["message"]
+    assert (event["entry"]["state"], event["entry"]["partial"]) == ("failed", HALF)
+    assert rows(client, url)[0]["partial"] == HALF
+    assert resume_page(client, url)["type"] == "done"
+    assert not any("already_translated" in sent_fields(b) for b in model[0])
+    assert rows(client, url)[0]["text"] == "پایان."
+
+
+def test_page_resume_that_fails_later_keeps_only_the_new_text(client, half, model):
+    url, _ = half
+    pick(client, url, "ai")
+    model[1][:] = [[{"response": "تازه "}, {"done": True, "done_reason": "length"}], DONE]
+    event = resume_page(client, url)
+    assert event["type"] == "error" and event["entry"]["partial"] == "تازه "
+    # It is a draft of the new subject now, so it goes on.
+    assert resume_page(client, url)["type"] == "done"
+    assert said(model[0][1]) == ["ai"] and "already_translated" in sent_fields(model[0][1])
+    assert rows(client, url)[0]["text"] == "تازه پایان."
+
+
+@pytest.mark.parametrize("token, kept", [("", HALF), ("تازه ", "تازه ")])
+def test_page_resume_stopped_during_the_fresh_start(client, half, monkeypatch, token, kept):
+    url, doc = half
+    pick(client, url, "ai")
+
+    async def stops(*args, **kwargs):
+        if token:
+            yield token
+        service = doc["paragraphs"]
+        service.stop(next(j for j in service.jobs.values() if not j.stopped))
+        await asyncio.sleep(5)
+        yield "never"
+
+    monkeypatch.setattr(ollama_service, "stream_translate", stops)
+    event = resume_page(client, url)
+    assert event["type"] == "stopped"
+    first, second = rows(client, url)
+    assert (first["state"], first["partial"], first["text"]) == ("stopped", kept, "")
+    assert second["state"] == "pending"
+
+
+def test_page_resume_leaves_edits_and_ready_translations_alone(client, half, model):
+    url, _ = half
+    stream(client, url, paragraph_id=rows(client, url)[1]["paragraph_id"])
+    second = rows(client, url)[1]
+    assert client.post(f"{url}/paragraphs/{second['paragraph_id']}/versions", json={
+        "action": "edit", "revision": second["revision"], "text": "ویرایش من"}).status_code == 200
+    before = rows(client, url)[1]
+    model[0].clear()
+    pick(client, url, "ai")
+    assert resume_page(client, url)["type"] == "done"
+    assert len(model[0]) == 1 and rows(client, url)[1] == before
+    # An interrupted replacement of a ready translation is not touched by the page either.
+    first = rows(client, url)[0]
+    model[1][:] = [CUT, DONE]
+    stream(client, url, paragraph_id=first["paragraph_id"], action="restart",
+           expected_revisions=page_revisions(client, url))
+    before = rows(client, url)
+    assert (before[0]["text"], before[0]["partial"]) == ("پایان.", HALF)
+    pick(client, url, "science")
+    assert resume_page(client, url)["type"] == "done"
+    assert len(model[0]) == 2 and rows(client, url) == before
 
 
 def test_translation_pick_during_a_page_starts_with_the_next_paragraph(client, book, model):

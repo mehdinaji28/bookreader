@@ -32,7 +32,7 @@ def build_paragraph_prompt(text, target_lang, context=("", ""), partial="", glos
         "Use previous and next only for context. Never translate them. "
         "Return only the translation with no labels or commentary."
         # Before the glossary, so that the user's own terms have the last word.
-        + subject_sentence(subject, language)
+        + subject_sentence(subject, language, text)
     )
     fields = {"target": text}
     for key, value in zip(("previous", "next"), context):

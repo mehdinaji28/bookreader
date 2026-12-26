@@ -101,11 +101,15 @@ class ParagraphTranslation:
             if (previous.get("prompt") != PROMPT_VERSION or previous.get("options") != options
                     or previous.get("model") != model):
                 raise ValueError("مدل یا تنظیمات تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
-            if previous.get("subject") != subject:
-                raise ValueError("موضوع کتاب تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
-            # One paragraph never mixes the old and the new translation of a term.
-            if previous.get("glossary", {}) != terms:
-                raise ValueError("واژه‌نامهٔ این بند تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
+            # One paragraph never mixes two subjects, or the old and the new translation of a term.
+            changed = ("موضوع کتاب" if previous.get("subject") != subject else
+                       "واژه‌نامهٔ این بند" if previous.get("glossary", {}) != terms else "")
+            if changed and req.paragraph_id is not None:
+                raise ValueError(f"{changed} تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
+            if changed:
+                # A page has no "start over" for one paragraph, so the page does it. The old draft
+                # stays in the database until the first new text takes its place.
+                draft = ""
         elif active.partial:
             await run_in_threadpool(self.repo.checkpoint, key, "", None, active.revision)
         prefix = resume_prefix(draft)
