@@ -111,10 +111,11 @@ class Interfere:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        for ending, answer in list(replies.items()):
+        for ending in list(replies):
             if scope["type"] == "http" and scope["path"].endswith(ending):
                 while replies.get(ending) == "gate":
                     await asyncio.sleep(.05)
+                answer = replies.get(ending)  # a held request may fail in the end
                 if isinstance(answer, int):
                     return await JSONResponse({"detail": "test-failure"}, status_code=answer)(scope, receive, send)
         await self.app(scope, receive, send)

@@ -63,6 +63,17 @@ export async function getDocumentInfo(docId) {
   return data;
 }
 
+export async function getSubjects() {
+  const { data } = await API.get('/subjects');
+  return data.subjects;
+}
+
+// `key` is null for no subject.
+export async function setSubject(docId, key) {
+  const { data } = await API.post(`/document/${docId}/subject`, { subject: key });
+  return data;
+}
+
 // A tab closing or switching books only releases its in-memory reader.
 export function releaseDocument(docId) {
   return fetch(`/api/document/${docId}/release`, { method: 'POST', keepalive: true })
