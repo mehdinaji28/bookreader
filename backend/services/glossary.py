@@ -84,8 +84,10 @@ def term_pattern(source):
     if re.search(r"[^aeiou\W]y$", source, re.IGNORECASE):
         last = f"(?:{last}|{last[:-1]}ies)"
     body = r"\s+".join([*words[:-1], last])
+    # Only these endings take "es". Anywhere else it makes another word: plan, planes.
+    plural = "e?s" if re.search(r"(?:[sxzo]|[cs]h)$", source, re.IGNORECASE) else "s"
     name = len(words) == 1 and source != source.lower()
-    return re.compile(rf"(?<!{_INSIDE}){body}(?:e?s)?(?:{_APOSTROPHE}s?)?(?!{_INSIDE})",
+    return re.compile(rf"(?<!{_INSIDE}){body}(?:{plural})?(?:{_APOSTROPHE}s?)?(?!{_INSIDE})",
                       0 if name else re.IGNORECASE)
 
 
@@ -155,9 +157,12 @@ def _bare(text):
 def _translation_pattern(target, language):
     """The start must be the start of a word. The end is free, for the endings of the language."""
     letters = [ch for ch in _bare(target) if not re.match(_GAP, ch)]
-    # Arabic writes the article and some short words onto the next one.
-    before = "(?:[وفبکل]{0,2}(?:ال|ل)?)?" if language == "ar" else ""
-    return re.compile(r"(?<!\w)" + before + f"{_GAP}*".join(map(re.escape, letters)))
+    start = r"(?<!\w)"
+    if language == "ar":  # The article and some short words are written onto the next one.
+        start += "(?:[وفبکل]{0,2}(?:ال|ل)?)?"
+    elif language == "zh":  # No spaces between words. Only a Latin word has a visible start.
+        start = "(?<![a-z0-9])" if letters and letters[0].isascii() else ""
+    return re.compile(start + f"{_GAP}*".join(map(re.escape, letters)))
 
 
 def has_translation(text, target, language):
@@ -468,16 +473,15 @@ async def scan_book(index, store, language):
                 break
         return page
 
-    def finish():
-        found = find_candidates(passages, store.kept(language))
-        return store.save_scan(language, found)
-
     page = 1
     try:
         while page <= index.total_pages:
             page = await run_in_threadpool(read, page)
             yield dict(type="progress", page=page - 1, total=index.total_pages)
-        found, shown = await run_in_threadpool(finish)
+        # Two steps: a stop while the terms are counted must not save them.
+        kept = await run_in_threadpool(store.kept, language)
+        candidates = await run_in_threadpool(find_candidates, passages, kept)
+        found, shown = await run_in_threadpool(store.save_scan, language, candidates)
     except Exception as exc:
         if index.closed:
             message = "سند بسته شد. کتاب را دوباره باز کنید."

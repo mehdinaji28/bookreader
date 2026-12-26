@@ -490,7 +490,7 @@ async def read_mismatches(doc_id: str, target_lang: str = "fa"):
 async def add_term(doc_id: str, req: TermRequest):
     glossary = _session(doc_id)["glossary"]
     _known_language(req.target_lang)
-    return await _glossary_change(glossary.add, req.target_lang, req.source, req.target)
+    return await _glossary_change(glossary.add, req.target_lang, req.source, req.target, req.state)
 
 
 async def _moving(source, pause=.5):

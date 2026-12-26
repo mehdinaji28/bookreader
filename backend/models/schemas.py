@@ -30,6 +30,7 @@ class TermRequest(BaseModel):
     source: str
     target: str
     target_lang: str = "fa"
+    state: Literal["candidate", "approved", "rejected"] = "approved"
 
 
 class TermScan(BaseModel):

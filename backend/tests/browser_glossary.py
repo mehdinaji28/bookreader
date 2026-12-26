@@ -76,9 +76,19 @@ async def suggest(items, language, model, background=True):
         return {key: "" if item["term"] == "TMG" else "معادل " + str(len(item["term"])) for key, item in items.items()}
 
 
+async def held_suggest(*args, original=main.suggest_terms):
+    """The real one. While "news" is in `slow`, a saved batch is not reported."""
+    async with aclosing(original(*args)) as events:
+        async for event in events:
+            while "news" in slow and event.get("terms"):
+                await asyncio.sleep(.05)
+            yield event
+
+
 browser_memory.delete_errors.clear()  # that test's own failures
 service.passages_of = noted_passages
 main.scan_book = held_scan
+main.suggest_terms = held_suggest
 service.PROGRESS_SECONDS = 0
 
 
@@ -275,6 +285,37 @@ def manual(ws, url, path):
     replies.clear()
     b.press("افزودن و تأیید")
     b.lists("lamp", "margin note", "source voice")
+    # The old failure is gone with the form that had it.
+    replies["/terms"] = 503
+    b.form("window", "پنجره")
+    b.press("افزودن و تأیید")
+    b.says("test-failure", ".add")
+    b.press("انصراف")
+    b.press("افزودن اصطلاح")
+    b.silent("test-failure", ".add")
+    # Enter twice during a slow request adds the term once, without a false duplicate.
+    replies["/terms"] = "gate"
+    b.form("window", "پنجره")
+    b.key("Enter")
+    b.key("Enter")
+    time.sleep(.2)
+    replies.clear()
+    b.lists("window", "lamp", "margin note", "source voice")
+    time.sleep(.4)
+    b.press("افزودن اصطلاح")
+    b.silent("از قبل در فهرست", ".add")
+    b.press("انصراف")
+    b.in_row("window", "کنار گذاشتن")
+    b.tab_count("ردشده", 1)
+    b.tab("ردشده")
+    b.in_row("window", "بازگرداندن")
+    b.tab("برای تأیید", 1)
+    with main.app.state.db.session(write=True) as session:
+        from db.models import Term
+        session.query(Term).filter_by(source="window").delete()
+    b.section("خواندن")
+    b.glossary()
+    b.tab("تأییدشده", 3)
     print("adding, duplicates and failure OK", flush=True)
 
     names = ["Mirela Ashdown", "Tobias Wren", "working draft", "Harrow Institute", "quiet hours"]
@@ -474,6 +515,48 @@ def exits(ws, url, path):
     assert not b.js(WARNS)
     print("slow and failed changes OK", flush=True)
 
+    # The other window changed the term after the text was typed. A visit to the reading page
+    # reads the list again, and the change is still not overwritten without a word.
+    edit("Harrow", "نوشتهٔ من")
+    term = b.stored()["Harrow"]
+    b.doc()["glossary"].change(term.id, "save", term.revision, "نوشتهٔ دیگر")
+    b.section("خواندن")
+    b.glossary()
+    time.sleep(.3)
+    b.value("Harrow", "نوشتهٔ من")
+    b.in_row("Harrow", "ذخیره")
+    b.note("Harrow", "این اصطلاح در پنجرهٔ دیگری تغییر کرده است.")
+    b.value("Harrow", "نوشتهٔ من")
+    assert b.stored()["Harrow"].target == "نوشتهٔ دیگر"
+    by_button()  # now the reader knows, and may decide to keep the own text
+    b.press("ذخیره و بازگشت", LEAVE)
+    b.in_library()
+    b.from_library()
+    assert b.stored()["Harrow"].target == "نوشتهٔ من"
+    # The same on the way out, before the reader has seen the message.
+    edit("Harrow", "بار دوم")
+    term = b.stored()["Harrow"]
+    b.doc()["glossary"].change(term.id, "save", term.revision, "دیگر")
+    b.section("خواندن")
+    b.glossary()
+    time.sleep(.3)
+    by_button()
+    b.press("ذخیره و بازگشت", LEAVE)
+    b.says("در پنجرهٔ دیگری تغییر کرده است", "[role=alertdialog]")
+    b.press("انصراف", LEAVE)
+    b.in_row("Harrow", "برگرداندن")
+    b.value("Harrow", "دیگر")
+    # Saving twice in a row is no conflict with oneself.
+    b.write("Harrow", "یک")
+    b.key("Enter")
+    b.write("Harrow", "دو")
+    wait(lambda: b.stored()["Harrow"].target == "یک")
+    b.check(f"{b.row('Harrow')}.ariaBusy === 'false'")
+    b.key("Enter")
+    b.note("Harrow", "")
+    wait(lambda: b.stored()["Harrow"].target == "دو")
+    print("a change in another window is never overwritten unseen OK", flush=True)
+
     # The language is not an exit: the text waits, and it is saved in its own language.
     edit("Harrow", "بنیاد هرو")
     b.form("Lantern", "فانوس")
@@ -606,6 +689,51 @@ def scan(ws, url, path):
     b.lists("Mirela Ashdown", "Harrow")
     replies.clear()
     print("search again, stop and failure keep the list OK", flush=True)
+
+    # A search deletes a candidate it no longer finds. Text typed for it stays in sight and is saved.
+    glossary = b.doc()["glossary"]
+    b.write("Harrow", "")
+    b.add_rows(["Ghost One", "Ghost Two", "Ghost Three", "Ghost Four", "Ghost Five"])
+    b.section("خواندن")
+    b.glossary()
+    for name in ("One", "Two", "Three", "Four"):
+        b.write("Ghost " + name, "روح " + name)
+    b.press("بررسی دوبارهٔ کتاب")
+    b.check(f"!{b.row('Ghost Five')}")
+    b.says("پیشنهاد معادل برای", ".glossary-bar .primary")
+    assert not [name for name in b.stored() if name.startswith("Ghost")]
+    for name in ("One", "Two", "Three", "Four"):
+        b.value("Ghost " + name, "روح " + name)
+    assert b.js(WARNS)
+    b.in_row("Ghost One", "تأیید")
+    b.in_row("Ghost Two", "رد")
+    wait(lambda: {"Ghost One", "Ghost Two"} <= set(b.stored()))
+    # Found again under a new number: the text moves to the new row.
+    b.add_rows(["Ghost Three"])
+    b.section("خواندن")
+    b.glossary()
+    b.check("Array.from(document.querySelectorAll('.term .source')).filter(e => e.innerText === 'Ghost Three').length === 1")
+    b.value("Ghost Three", "روح Three")
+    # Another window deletes one that this window has not read again.
+    b.add_rows(["Ghost Six"])
+    b.section("خواندن")
+    b.glossary()
+    b.write("Ghost Six", "روح Six")
+    glossary.save_scan("fa", [])
+    b.js("document.querySelector('#return-library').click()")
+    b.press("ذخیره و بازگشت", LEAVE)
+    b.in_library()
+    b.from_library()
+    ghosts = {name: (t.state, t.target) for name, t in b.stored().items() if name.startswith("Ghost")}
+    assert ghosts == {"Ghost One": ("approved", "روح One"), "Ghost Two": ("rejected", ""),
+                      **{"Ghost " + n: ("candidate", "روح " + n) for n in ("Three", "Four", "Six")}}, ghosts
+    with main.app.state.db.session(write=True) as session:
+        from db.models import Term
+        session.query(Term).filter(Term.source.startswith("Ghost")).delete()
+    b.glossary()
+    b.press("بررسی دوبارهٔ کتاب")
+    b.lists("Mirela Ashdown", "Harrow")
+    print("text of a deleted candidate is kept and saved OK", flush=True)
 
     # Only part of a long list fits.
     b.write("Harrow", "")
@@ -751,6 +879,28 @@ def suggestions(ws, url, path):
     assert [len(terms) for _, terms in suggested] == [2]
     print("failure keeps the finished ones and tries the rest OK", flush=True)
 
+    # The batch is saved, but the news of it never arrives: the list is read again.
+    for change in (lambda: b.press("توقف"), lambda: b.model("other:4b")):
+        names = [f"News {letter}{len(b.stored())}" for letter in "AB"]
+        b.add_rows(names)
+        b.section("خواندن")
+        b.glossary()
+        slow[:] = ["news"]
+        b.write(names[1], "نوشتهٔ من")
+        b.press("پیشنهاد معادل برای ۲ اصطلاح" if b.js("document.querySelector('.glossary-bar .primary').innerText.includes('۲')")
+                else "پیشنهاد معادل برای ۱ اصطلاح")
+        wait(lambda: b.stored()[names[0]].target)
+        time.sleep(.2)
+        b.value(names[0], "")
+        change()
+        b.value(names[0], f"معادل {len(names[0])}")
+        b.value(names[1], "نوشتهٔ من")
+        slow.clear()
+        b.says("تأیید", ".glossary")
+        b.check("!document.querySelector('.glossary-bar .count')")
+    b.model("qwen3:4b-instruct")
+    print("saved suggestions are always shown OK", flush=True)
+
     # Changing the mind: stop, another model, back to the first one, leaving the book.
     def start():
         b.add_rows([f"Next {letter}{len(suggested)}" for letter in "ABC"])
@@ -759,8 +909,8 @@ def suggestions(ws, url, path):
         abandoned.clear()
         suggested.clear()
 
-    def running(model):
-        wait(lambda: suggested and suggested[-1][0] == model)
+    def running(model, times):
+        wait(lambda: len(suggested) == times and suggested[-1][0] == model)
 
     def free():
         wait(lambda: not model_queue._busy and not model_queue._background)
@@ -768,17 +918,17 @@ def suggestions(ws, url, path):
     start()
     slow[:] = ["suggest"]
     b.press("پیشنهاد معادل برای ۳ اصطلاح")
-    running("qwen3:4b-instruct")
+    running("qwen3:4b-instruct", 1)
     b.press("توقف")
     free()
     assert len(abandoned) == 1
     b.press("پیشنهاد معادل برای ۳ اصطلاح")
-    running("qwen3:4b-instruct")
+    running("qwen3:4b-instruct", 2)
     b.model("other:4b")
-    running("other:4b")
+    running("other:4b", 3)
     assert len(abandoned) == 2
     b.model("qwen3:4b-instruct")
-    running("qwen3:4b-instruct")
+    running("qwen3:4b-instruct", 4)
     assert [model for model, _ in abandoned] == ["qwen3:4b-instruct", "qwen3:4b-instruct", "other:4b"]
     b.section("خواندن")  # goes on behind the reading page
     time.sleep(.2)
@@ -1278,6 +1428,24 @@ def finish(ws, url, path):
     replies.clear()
     b.press("انصراف")
     print("long text, slow and failed answers OK", flush=True)
+
+    # The unfinished translation of a stopped paragraph is a translation too.
+    b.section("خواندن")
+    b.page(4)
+    b.check("document.querySelector('.origin .reading-src')?.innerText.includes('Harrow')")
+    slow[:] = ["Harrow"]
+    b.press("ترجمهٔ صفحه")
+    b.says("نیمهٔ اول", ".destination .reading-fa")
+    b.press("توقف")
+    slow.clear()
+    b.check("!document.querySelector('.pair.running') && !!document.querySelector('.destination .reading-fa')")
+    select(".destination .reading-fa", 0, 5)
+    b.press("به واژه‌نامه", look)
+    fields("", "نیمهٔ")
+    b.press("انصراف")
+    b.section("خواندن")
+    b.page(1)
+    print("from an unfinished translation OK", flush=True)
 
     # The delete question names the glossary.
     b.js("document.querySelector('header [aria-haspopup=menu]').click()")

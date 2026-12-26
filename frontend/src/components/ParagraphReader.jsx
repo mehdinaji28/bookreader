@@ -256,7 +256,8 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     if (!text || !selection.rangeCount) return;
     // Text without a translation shows its source, also in the place of the translation.
     const row = rows.find(r => r.paragraph_id === event.target.closest('[data-pid]')?.dataset.pid);
-    const translated = Boolean(row?.text && event.target.closest('.destination') && !event.target.closest('.reading-src'));
+    const shown = row?.text || (row?.block_kind !== 'table' && row?.partial);
+    const translated = Boolean(shown && event.target.closest('.destination') && !event.target.closest('.reading-src'));
     onSelect(text, translated, row?.source);
   }
 

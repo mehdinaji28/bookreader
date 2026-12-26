@@ -73,17 +73,20 @@ class Glossary:
                     entry["places"].append({"paragraph_id": pid, "page": page, "text": text[:PLACE_TEXT]})
         return found
 
-    def add(self, language, source, target):
-        """A term written by the user is approved: they chose its translation."""
+    def add(self, language, source, target, state="approved"):
+        """A term written by the user is approved: they chose its translation.
+
+        Another state is for a candidate that a search deleted while the user worked on it.
+        """
         source, target = clean_source(source), clean_target(target)
-        if not target:
+        if state == "approved" and not target:
             raise ValueError(NO_TARGET)
         with self.storage.db.session(write=True) as session:
             self._check_book(session)
             if found := session.scalar(self._rows(language).filter_by(key=term_key(source))):
                 raise TermConflict(DUPLICATE, _term(found))
             row = Row(book_id=self.storage.book_id, target_language=language, source=source,
-                      key=term_key(source), target=target, suggested=False, state="approved",
+                      key=term_key(source), target=target, suggested=False, state=state,
                       origin="manual", revision=1)
             session.add(row)
             session.flush()

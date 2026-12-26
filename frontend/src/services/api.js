@@ -352,8 +352,8 @@ export async function getMismatches(docId, language, signal) {
   return data.mismatches;
 }
 
-export async function addTerm(docId, language, source, target) {
-  const { data } = await API.post(`/document/${docId}/terms`, { source, target, target_lang: language });
+export async function addTerm(docId, language, source, target, state = 'approved') {
+  const { data } = await API.post(`/document/${docId}/terms`, { source, target, target_lang: language, state });
   return data;
 }
 

@@ -138,9 +138,15 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
     glossary.act(term, 'save');
   }
 
+  function openForm() {
+    if (!adding) glossary.clearFormProblem(); // from a request that failed after the form was closed
+    setAdding(true);
+  }
+
   function closeForm() {
     setAdding(false);
     stopAsking();
+    glossary.clearFormProblem();
     glossary.setForm({ source: '', target: '' });
     addButton.current.focus();
   }
@@ -291,7 +297,7 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
       </div>
       <div className="title-actions">
         {hasList && <button type="button" className="quiet" disabled={Boolean(work)} onClick={() => start('scan')}>بررسی دوبارهٔ کتاب</button>}
-        <button ref={addButton} type="button" className="outlined" disabled={!terms} aria-expanded={adding} onClick={() => setAdding(true)}>
+        <button ref={addButton} type="button" className="outlined" disabled={!terms} aria-expanded={adding} onClick={openForm}>
           <FiPlus size={16} className="text-accent" aria-hidden="true" />افزودن اصطلاح</button>
       </div>
     </div>

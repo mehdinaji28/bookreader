@@ -3,6 +3,8 @@ import asyncio
 import json
 from pathlib import Path
 import random
+import threading
+import time
 
 import httpx
 import pytest
@@ -183,6 +185,22 @@ def test_store_upgrade_from_0004_keeps_translations(tmp_path):
     db.close()
 
 
+def test_store_a_deleted_candidate_comes_back_as_it_was_decided(client, tmp_path):
+    """A search may delete a candidate while the user writes its translation."""
+    url, _ = setup_book(client, tmp_path)
+
+    def put(source, target, state):
+        return client.post(url + "/terms", json={"source": source, "target": target, "state": state})
+
+    waiting = put("lamp", "چراغ", "candidate").json()
+    assert (waiting["state"], waiting["target"], waiting["origin"]) == ("candidate", "چراغ", "manual")
+    assert put("gate", "", "rejected").json()["state"] == "rejected"
+    assert put("door", "در", "approved").json()["state"] == add(client, url, "wall").json()["state"] == "approved"
+    assert put("roof", " ", "approved").status_code == 400
+    assert put("roof", "بام", "unknown").status_code == 422
+    assert put("Lamp x", "", "rejected").status_code == 200 and put("lamp", "x", "rejected").status_code == 409
+
+
 # ─── Task 3: which terms are in a text ───────────────────────
 
 def term(source, target=None, state="approved", **more):
@@ -233,6 +251,18 @@ def test_select_accepts_simple_forms(text):
 def test_select_plural_forms():
     assert selected("Many batches of batteries.", "batch", "battery") == ["batch", "battery"]
     assert selected("The Joneses’ house", "Jones") == ["Jones"]
+    for source, plural in (("plan", "plans"), ("box", "boxes"), ("class", "classes"), ("dish", "dishes"),
+                           ("hero", "heroes"), ("photo", "photos"), ("stomach", "stomachs"), ("story", "stories"),
+                           ("GPU", "GPUs"), ("BUS", "BUSes"), ("waltz", "waltzes")):
+        assert selected(f"Many {plural} here.", source) == [source], plural
+
+
+@pytest.mark.parametrize("source, text", [
+    ("plan", "The planes landed."), ("car", "She cares."), ("not", "He took notes."), ("Car", "Cares"),
+    ("quiet plan", "Two quiet planes."), ("gap", "Two gapes’ width."), ("tim", "Many times."),
+])
+def test_select_another_word_with_es_is_not_a_plural(source, text):
+    assert selected(text, source) == []
     assert selected("Reader's Guide", "Reader’s Guide") == ["Reader’s Guide"]
 
 
@@ -439,6 +469,41 @@ def test_scan_stopped_in_the_middle_saves_nothing(client, tmp_path, monkeypatch)
     asyncio.run(run())
     assert terms(client, f"/api/document/{key}") == []
     assert scan(client, f"/api/document/{key}")[-1]["type"] == "done"
+
+
+def test_scan_stopped_while_counting_saves_nothing(client, tmp_path, monkeypatch):
+    """The last page is read, but the list is not saved yet."""
+    from services import glossary
+    key, doc = upload(client, book_pages(tmp_path, BOOK))
+    insert(doc, "Old Name")
+    before = terms(client, f"/api/document/{key}")
+    original, counting, finished = glossary.find_candidates, threading.Event(), threading.Event()
+
+    def slow_count(*args):
+        counting.set()
+        time.sleep(.3)
+        try:
+            return original(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(glossary, "find_candidates", slow_count)
+
+    async def run():
+        async def read():
+            async for _ in main._moving(scan_events(doc)):
+                pass
+        task = asyncio.create_task(read())
+        await asyncio.to_thread(counting.wait, 5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.to_thread(finished.wait, 5)
+        await asyncio.sleep(.3)
+
+    asyncio.run(run())
+    assert terms(client, f"/api/document/{key}") == before
+    assert scan(client, f"/api/document/{key}")[-1]["type"] == "done"
+    assert terms(client, f"/api/document/{key}") != before
 
 
 def test_scan_twice_at_the_same_time(client, tmp_path, monkeypatch):
@@ -978,6 +1043,15 @@ def test_mismatch_ignores_the_way_of_writing(target, translated, missing):
 def test_mismatch_accepts_the_arabic_article(translated, found):
     from services.glossary import has_translation
     assert has_translation(translated, "نافذة", "ar") is found
+
+
+@pytest.mark.parametrize("target, translated, found", [
+    ("漂移分数", "我们测量漂移分数。", True), ("漂移分数", "漂移分数很高。", True), ("漂移分数", "看漂移 分数", True),
+    ("漂移分数", "分数很高。", False), ("漂移分数", "使用GPT漂移分数", True), ("GPT", "使用GPT模型。", True),
+    ("GPT", "使用NanoGPT模型。", False)])
+def test_mismatch_finds_a_chinese_translation_inside_a_sentence(target, translated, found):
+    from services.glossary import has_translation
+    assert has_translation(translated, target, "zh") is found
 
 
 def test_mismatch_lists_translated_paragraphs_of_approved_terms(client, tmp_path):

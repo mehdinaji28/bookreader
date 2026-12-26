@@ -76,12 +76,14 @@ export function useSuggestion({ docId, language, model, onAnswer }) {
 // The glossary of one open book. Typed text and the lists of every language live here, so
 // they survive a visit to the reading section and a change of the target language.
 export default function useGlossary({ docId, language, model, visible }) {
-  const [lists, setLists] = useState({}); // language → terms
+  const [lists, showLists] = useState({}); // language → terms
+  const latestLists = useRef(lists);
   const [loadError, setLoadError] = useState('');
   const [attempt, setAttempt] = useState(0);
   // The refs are the current truth between renders.
   const [drafts, showDrafts] = useState({}); // term id → typed translation
   const latestDrafts = useRef(drafts);
+  const bases = useRef(new Map()); // term id → the version its draft was started from
   const [forms, showForms] = useState({}); // language → the text of the "add a term" form
   const latestForms = useRef(forms);
   const known = useRef(new Map()); // term id → the newest version seen, in any language
@@ -107,10 +109,23 @@ export default function useGlossary({ docId, language, model, visible }) {
     setLoadError('');
   }
 
-  const setDrafts = update => {
-    latestDrafts.current = update(latestDrafts.current);
-    showDrafts(latestDrafts.current);
-  };
+  const setLists = useCallback(update => {
+    latestLists.current = update(latestLists.current);
+    showLists(latestLists.current);
+  }, []);
+  // Without a value the draft is gone. `base` is the version the user saw when the draft began.
+  const setDraft = useCallback((id, value, base) => {
+    const next = { ...latestDrafts.current };
+    if (value === undefined) {
+      delete next[id];
+      bases.current.delete(id);
+    } else {
+      next[id] = value;
+      if (!bases.current.has(id)) bases.current.set(id, base);
+    }
+    latestDrafts.current = next;
+    showDrafts(next);
+  }, []);
   const setForm = (value, lang = language) => {
     latestForms.current = { ...latestForms.current, [lang]: value };
     showForms(latestForms.current);
@@ -123,15 +138,29 @@ export default function useGlossary({ docId, language, model, visible }) {
     known.current.set(term.id, newest);
     return newest;
   }, []);
+  // Another row takes the place of one that the backend no longer has. Its draft moves along.
+  const moveDraft = useCallback((id, term) => {
+    const draft = latestDrafts.current[id];
+    setDraft(id, undefined);
+    if (draft !== undefined && !(term.id in latestDrafts.current)) setDraft(term.id, draft, term);
+  }, [setDraft]);
+  // A search deletes the candidates it no longer finds, but never the text typed for them.
   const replaceList = useCallback((lang, terms) => {
     const list = terms.map(remember);
-    setLists(old => ({ ...old, [lang]: list }));
-  }, [remember]);
+    const ids = new Set(list.map(term => term.id));
+    const kept = (latestLists.current[lang] ?? []).filter(term => {
+      if (ids.has(term.id) || !(term.id in latestDrafts.current)) return false;
+      const twin = list.find(other => sameTerm(other.source, term.source));
+      if (twin) moveDraft(term.id, twin);
+      return !twin;
+    });
+    setLists(old => ({ ...old, [lang]: [...kept, ...list] }));
+  }, [remember, moveDraft, setLists]);
   const put = useCallback(terms => {
     const fresh = new Map(terms.map(term => [term.id, remember(term)]));
     setLists(old => Object.fromEntries(Object.entries(old).map(
       ([lang, list]) => [lang, list.map(term => fresh.get(term.id) ?? term)])));
-  }, [remember]);
+  }, [remember, setLists]);
 
   // Read again at every visit: another window may have changed the list.
   useEffect(() => {
@@ -159,29 +188,54 @@ export default function useGlossary({ docId, language, model, visible }) {
     return result;
   }
 
-  async function send(id, action, target) {
-    const term = known.current.get(id);
+  // What the backend has now. The user's text goes on from this version.
+  function accept(term) {
+    put([term]);
+    if (bases.current.has(term.id)) bases.current.set(term.id, term);
+    return term.id;
+  }
+
+  // Returns the id of the saved term: another one when a search had deleted the old row.
+  async function send(id, action, target, lang) {
+    // The version the user was looking at. A newer one must not be overwritten unseen.
+    const term = bases.current.get(id) ?? known.current.get(id);
     try {
-      const saved = await changeTerm(docId, id, { action, target, revision: term.revision });
-      put([saved]);
+      return accept(await changeTerm(docId, id, { action, target, revision: term.revision }));
     } catch (err) {
+      if (err.response?.status === 404) return addAgain(term, action, target, lang);
       const now = err.response?.data?.term;
       if (!now) throw err;
-      put([now]);
+      accept(now);
       // Not a real conflict: a suggestion arrived in the empty row the user was writing in.
       const suggested = now.suggested && now.state === 'candidate' && term.state === 'candidate' && !term.target;
       if (!suggested) throw err;
-      put([await changeTerm(docId, id, { action, target, revision: now.revision })]);
+      return accept(await changeTerm(docId, id, { action, target, revision: now.revision }));
+    }
+  }
+
+  async function addAgain(term, action, target, lang) {
+    const state = { approve: 'approved', reject: 'rejected' }[action] ?? term.state;
+    const replace = now => {
+      remember(now);
+      moveDraft(term.id, now);
+      setLists(old => {
+        const rows = old[lang].filter(t => t.id !== now.id);
+        const place = rows.findIndex(t => t.id === term.id);
+        return { ...old, [lang]: place < 0 ? [now, ...rows] : rows.with(place, now) };
+      });
+      return now.id;
+    };
+    try {
+      return replace(await addTerm(docId, lang, term.source, target ?? term.target, state));
+    } catch (err) {
+      if (err.response?.data?.term) replace(err.response.data.term); // found again meanwhile
+      throw err;
     }
   }
 
   function clearDraft(id, submitted) {
-    setDrafts(old => {
-      if (old[id] !== submitted) return old; // typed on while the request ran
-      const next = { ...old };
-      delete next[id];
-      return next;
-    });
+    // Otherwise the user typed on while the request ran.
+    if (latestDrafts.current[id] === submitted) setDraft(id, undefined);
   }
 
   function act(term, action) {
@@ -191,31 +245,29 @@ export default function useGlossary({ docId, language, model, visible }) {
     setBusy(old => [...old, id]);
     setProblem(null);
     enqueue(async () => {
-      await send(id, action, target);
-      clearDraft(id, draft);
+      clearDraft(await send(id, action, target, language), draft);
     }).catch(err => setProblem({ id, message: errorMessage(err) }))
       .finally(() => setBusy(old => old.filter(other => other !== id)));
   }
 
   function type(term, value) {
-    setDrafts(old => {
-      const next = { ...old };
-      if (value === undefined || value === known.current.get(term.id).target) delete next[term.id];
-      else next[term.id] = value;
-      return next;
-    });
+    const now = known.current.get(term.id);
+    setDraft(term.id, value === now.target ? undefined : value, now);
   }
 
   // True when the term was added. A term that exists already is shown by the form itself.
   async function add() {
     const submitted = latestForms.current[language];
     setProblem(null);
+    setBusy(old => [...old, 'form']);
     try {
       await enqueue(() => sendForm(language, submitted));
       return true;
     } catch (err) {
       setProblem({ id: 'form', message: errorMessage(err) });
       return false;
+    } finally {
+      setBusy(old => old.filter(id => id !== 'form'));
     }
   }
 
@@ -247,8 +299,9 @@ export default function useGlossary({ docId, language, model, visible }) {
       const term = known.current.get(Number(key));
       if (term.state === 'approved' && !value.trim()) throw new Error(`معادل «${term.source}» خالی است.`);
       await enqueue(async () => {
-        await send(term.id, 'save', value);
-        clearDraft(term.id, value);
+        // The list of its language holds every term with typed text.
+        const lang = Object.keys(latestLists.current).find(key => latestLists.current[key].some(t => t.id === term.id));
+        clearDraft(await send(term.id, 'save', value, lang), value);
       });
     }
     for (const [lang, submitted] of typed()) {
@@ -293,7 +346,11 @@ export default function useGlossary({ docId, language, model, visible }) {
       setWork(null);
     };
     run();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // A batch may be saved without the news of it, so the list is read again at every end.
+      if (work === 'suggest') setAttempt(n => n + 1);
+    };
   }, [work, using, docId, language, put, replaceList]);
 
   function start(kind) {
