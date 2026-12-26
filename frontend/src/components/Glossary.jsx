@@ -1,8 +1,9 @@
 import { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { FiAlertCircle, FiCheck, FiPlus, FiSquare } from 'react-icons/fi';
-import useGlossary, { sameTerm, useMismatches } from '../lib/useGlossary';
+import useGlossary, { sameTerm, useMismatches, useSuggestion } from '../lib/useGlossary';
 import { fa } from '../lib/ui';
+import { Sparkle } from './ParagraphTools';
 import './Glossary.css';
 
 const TABS = [['candidate', 'برای تأیید'], ['approved', 'تأییدشده'], ['rejected', 'ردشده']];
@@ -28,11 +29,15 @@ function Blank({ text: [title, body], children }) {
   return <div className="blank"><b>{title}</b><p>{body}</p>{children}</div>;
 }
 
+function Reason({ message }) {
+  return message.includes('ollama serve')
+    ? <>ارتباط با Ollama برقرار نشد. در ترمینال <code dir="ltr">ollama serve</code> را اجرا کنید.</> : <bdi>{message}</bdi>;
+}
+
 function Failure({ outcome, kept }) {
-  const down = outcome.message.includes('ollama serve');
   return <div className="glossary-alert" role="alert"><span>
     <b>{outcome.work === 'scan' ? 'بررسی کتاب کامل نشد.' : 'پیشنهاد معادل کامل نشد.'}</b>{' '}
-    {down ? <>ارتباط با Ollama برقرار نشد. در ترمینال <code dir="ltr">ollama serve</code> را اجرا کنید.</> : <bdi>{outcome.message}</bdi>}{' '}
+    <Reason message={outcome.message} />{' '}
     {outcome.work === 'suggest' ? 'معادل‌هایی که تا اینجا آمده‌اند ذخیره شده‌اند.' : kept && 'فهرست قبلی حفظ شد.'}
   </span></div>;
 }
@@ -49,7 +54,28 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
   const addButton = useRef(null);
   const sourceField = useRef(null);
   const targetField = useRef(null);
+  const askButton = useRef(null);
   const targetDir = ['fa', 'ar'].includes(language) ? 'rtl' : 'ltr';
+
+  const { ask, start: startAsking, cancel: stopAsking } = useSuggestion({ docId, language, model, onAnswer(target, arrived) {
+    const waiting = document.activeElement === askButton.current;
+    flushSync(() => {
+      glossary.setForm({ ...form, target });
+      arrived();
+    });
+    // The user waited at the button: go on to the text, ready to be changed or approved.
+    if (!waiting) return;
+    targetField.current.focus();
+    targetField.current.select();
+  } });
+  const asking = ask?.state === 'asking';
+
+  // What the user writes or selects goes before a suggestion that is still on its way.
+  function editForm(part) {
+    stopAsking();
+    glossary.clearFormProblem();
+    glossary.setForm({ ...form, ...part });
+  }
 
   useImperativeHandle(ref, () => ({
     hasUnsavedEdits: glossary.hasUnsavedEdits,
@@ -59,7 +85,7 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
     compose(part) {
       const next = { ...form, ...part };
       flushSync(() => {
-        glossary.setForm(next);
+        editForm(part);
         setAdding(true);
       });
       (next.source.trim() ? targetField : sourceField).current.focus();
@@ -67,10 +93,11 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
   }));
 
   const suggesting = work === 'suggest';
+  const modelBusy = suggesting || asking;
   useEffect(() => {
-    onSuggesting(suggesting);
+    onSuggesting(modelBusy);
     return () => onSuggesting(false);
-  }, [suggesting, onSuggesting]);
+  }, [modelBusy, onSuggesting]);
 
   useEffect(() => {
     if (adding) sourceField.current?.focus();
@@ -113,6 +140,7 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
 
   function closeForm() {
     setAdding(false);
+    stopAsking();
     glossary.setForm({ source: '', target: '' });
     addButton.current.focus();
   }
@@ -131,6 +159,20 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
     setTab(twin.state);
     setQuery(twin.source);
     closeForm();
+  }
+
+  // One line under the form: a problem, or what the model is doing.
+  let formNote = null;
+  let formProblem = true;
+  if (twin) formNote = <>این اصطلاح از قبل در فهرست هست. <button type="button" className="go" onClick={showTwin}>نمایش آن</button></>;
+  else if (problem?.id === 'form') formNote = problem.message;
+  else if (ask?.state === 'failed') formNote = <Reason message={ask.message} />;
+  else {
+    formProblem = false;
+    if (asking) formNote = 'در حال پیشنهاد معادل… اگر خودتان بنویسید، پیشنهاد کنار می‌رود.';
+    else if (ask && ask.target === form.target) {
+      formNote = 'پیشنهاد مدل است. اگر لازم است ویرایشش کنید. برای پیشنهاد تازه، معادل را پاک کنید.';
+    }
   }
 
   function note(term) {
@@ -268,17 +310,28 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
         <label>اصطلاح در متن کتاب
           <input ref={sourceField} className="field" dir="auto" autoComplete="off" maxLength={120} value={form.source}
             aria-invalid={Boolean(twin)} aria-describedby="term-problem"
-            onChange={e => glossary.setForm({ ...form, source: e.target.value })} /></label>
-        <label>معادل {languageLabel}
-          <input ref={targetField} className="field" dir={targetDir} autoComplete="off" maxLength={200} value={form.target}
-            onChange={e => glossary.setForm({ ...form, target: e.target.value })} /></label>
+            onChange={e => editForm({ source: e.target.value })} /></label>
+        <div className="asked">
+          <label htmlFor="term-target">معادل {languageLabel}</label>
+          <div>
+            <input ref={targetField} id="term-target" className="field" dir={targetDir} autoComplete="off" maxLength={200}
+              placeholder="معادل را بنویسید" value={form.target} aria-describedby="term-problem"
+              onChange={e => editForm({ target: e.target.value })} />
+            {/* One button element for every step, so the keyboard focus stays on it. */}
+            <button ref={askButton} type="button" className="outlined"
+              disabled={!asking && Boolean(!form.source.trim() || form.target.trim() || twin)}
+              onClick={() => (asking ? stopAsking() : startAsking(form.source, form.paragraph))}>
+              {asking ? <><FiSquare size={12} fill="currentColor" aria-hidden="true" />توقف</>
+                : <><Sparkle size={15} className="text-accent" aria-hidden="true" />
+                  {ask?.state === 'failed' ? 'تلاش دوباره' : 'پیشنهاد معادل'}</>}</button>
+          </div>
+        </div>
         <div>
           <button className="primary" disabled={!complete}>افزودن و تأیید</button>
           <button type="button" className="no" onClick={closeForm}>انصراف</button>
         </div>
-        {(twin || problem?.id === 'form') && <span id="term-problem" className="add-problem" role="alert">
-          {twin ? <>این اصطلاح از قبل در فهرست هست. <button type="button" className="go" onClick={showTwin}>نمایش آن</button></>
-            : problem.message}</span>}
+        <span id="term-problem" className={'add-note' + (formNote && formProblem ? ' bad' : '')}
+          role={formNote && formProblem ? 'alert' : 'status'}>{formNote}</span>
       </form>}
       {failed && <Failure outcome={failed} kept={hasList} />}
       {lost && <div className="glossary-alert" role="alert">{lost.message}</div>}

@@ -26,10 +26,10 @@ from models.schemas import (
     TranslateRequest, RefineRequest, ChatRequest,
     TranslateResponse, ChatResponse, DocumentInfo, LibraryBook,
     ParagraphRequest, VersionRequest, ReadingPosition, WarmRequest,
-    TermRequest, TermChange, TermScan, TermSuggest,
+    TermRequest, TermChange, TermScan, TermSuggest, TermTranslate,
 )
 from services import ollama_service, pdf_service, docx_service, epub_service
-from services.glossary import TermConflict, scan_book, suggest_terms
+from services.glossary import TermConflict, clean_source, scan_book, suggest_term, suggest_terms
 from services.paragraph_index import ParagraphIndex
 from services.translation_manager import TranslationManager
 from services.paragraph_translation import ParagraphTranslation
@@ -531,6 +531,19 @@ async def suggest(doc_id: str, req: TermSuggest):
     glossary = _session(doc_id)["glossary"]
     _known_language(req.target_lang)
     events = suggest_terms(glossary, req.target_lang, req.model)
+    return StreamingResponse(_moving(events), media_type="application/x-ndjson")
+
+
+@app.post("/api/document/{doc_id}/terms/translate")
+async def translate_term(doc_id: str, req: TermTranslate):
+    """A suggestion for the term being added. A stream, so that dropping the request stops the model."""
+    _session(doc_id)
+    _known_language(req.target_lang)
+    try:
+        source = clean_source(req.source)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    events = suggest_term(source, req.text, req.target_lang, req.model)
     return StreamingResponse(_moving(events), media_type="application/x-ndjson")
 
 

@@ -501,9 +501,10 @@ def usable_suggestion(source, target, language):
     """The cleaned suggestion, or None. Small models mix scripts or return the term itself."""
     if not isinstance(target, str):
         return None
-    target = one_line(target).strip("«»“”\"'").rstrip(".،,").strip()
+    target = one_line(target).lstrip("«»“”\"' ").rstrip("«»“”\"'.،, ")
     allowed = _SCRIPTS.get(language, set()) | {"LATIN"}
-    if not any(ch.isalpha() for ch in target) or len(target) > MAX_TARGET:
+    # A small model may wrap its answer in a second JSON object.
+    if not any(ch.isalpha() for ch in target) or len(target) > MAX_TARGET or re.search(r"[{}]", target):
         return None
     for word in re.findall(r"[^\W\d_]+", target):
         scripts = {unicodedata.name(ch, "?").split()[0] for ch in word}
@@ -513,6 +514,16 @@ def usable_suggestion(source, target, language):
     if language in _SCRIPTS and source == source.lower() and target.casefold() == source.casefold():
         return None
     return target
+
+
+def _suggestion_error(exc):
+    if isinstance(exc, (httpx.ConnectError, ollama.OllamaUnavailable)):
+        message = "ارتباط با Ollama برقرار نشد. اجرای ollama serve را بررسی کنید."
+    elif isinstance(exc, httpx.TimeoutException):
+        message = "مهلت پاسخ مدل تمام شد. دوباره تلاش کنید یا مدل کوچک‌تری انتخاب کنید."
+    else:
+        message = str(exc) or "پیشنهاد معادل کامل نشد."
+    return dict(type="error", message=message)
 
 
 async def suggest_terms(store, language, model):
@@ -543,11 +554,26 @@ async def suggest_terms(store, language, model):
             left = {t.id for t in await run_in_threadpool(waiting)} & ids - tried
             yield dict(type="progress", done=len(ids) - len(left), total=len(ids),
                        terms=[asdict(t) for t in saved], missing=failed)
-    except (httpx.ConnectError, ollama.OllamaUnavailable):
-        yield dict(type="error", message="ارتباط با Ollama برقرار نشد. اجرای ollama serve را بررسی کنید.")
-    except httpx.TimeoutException:
-        yield dict(type="error", message="مهلت پاسخ مدل تمام شد. دوباره تلاش کنید یا مدل کوچک‌تری انتخاب کنید.")
     except Exception as exc:
-        yield dict(type="error", message=str(exc) or "پیشنهاد معادل کامل نشد.")
+        yield _suggestion_error(exc)
     else:
         yield dict(type="done", done=len(ids), total=len(ids), missing=missing)
+
+
+async def suggest_term(source, text, language, model):
+    """One suggestion for the term in the form. Nothing is saved: the user edits and approves it.
+
+    `text` is the paragraph the term was selected in. Its sentence shows the model the meaning.
+    The user waits for this answer, so it goes before the background work. `target` is empty
+    when the model wrote nothing usable.
+    """
+    try:
+        text = one_line(text)
+        place = re.search(re.escape(source), text, re.IGNORECASE)
+        example = _example(text, place.start()) if place else ""
+        model = await ollama._resolve_model(model)
+        answer = await ollama.suggest_translations(
+            {"t0": {"term": source, "example": example}}, language, model, background=False)
+        yield dict(type="done", target=usable_suggestion(source, answer.get("t0"), language) or "")
+    except Exception as exc:
+        yield _suggestion_error(exc)

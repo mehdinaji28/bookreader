@@ -1,6 +1,6 @@
 """Run python backend/tests/browser_glossary.py after building frontend/dist.
 Requires Chrome (or TEST_CHROME), like browser_memory. Fake model, synthetic PDF,
-temporary storage. Add one part (manual, exits, scan, suggest, mismatch, finish) to run it alone; the
+temporary storage. Add one part (manual, exits, scan, suggest, one, mismatch, finish) to run it alone; the
 parts can run side by side. Set SHOTS to a folder to save screenshots.
 """
 import asyncio
@@ -36,6 +36,8 @@ WARNS = """(() => {const e = new Event('beforeunload', {cancelable: true});
 
 read = []  # pages the search has read
 suggested = []  # [model, terms] of every batch that reached the model
+examples = []  # the sentence of each term asked alone
+unusable = []  # not empty: the model writes nothing usable
 
 
 def noted_passages(paragraph, original=service.passages_of):
@@ -54,11 +56,15 @@ async def held_scan(*args, original=main.scan_book):
                 yield event
 
 
-async def suggest(items, language, model):
+async def suggest(items, language, model, background=True):
     """Like the real one: the request waits in the background queue and holds the only slot."""
     terms = [item["term"] for item in items.values()]
-    async with model_queue.slot(background=True):
+    async with model_queue.slot(background=background):
         suggested.append([model, terms])
+        if not background:
+            examples.append(items["t0"]["example"])
+            if unusable:
+                return {"t0": ""}
         if down:
             raise httpx.ConnectError("refused")
         try:
@@ -808,6 +814,222 @@ def suggestions(ws, url, path):
     print("stop, other models and leaving free the model OK", flush=True)
 
 
+# Values of the approved artboard project/GlossarySuggestOne.dc.html.
+ONE_DESIGN = {
+    ".add .asked": {"rowGap": "6px"},
+    ".add .asked > div": {"columnGap": "8px"},
+    ".add .asked .outlined": {"height": "44px", "minWidth": "132px", "fontSize": "13.5px", "fontWeight": "600",
+                              "borderRadius": "12px", "borderTopColor": "rgb(169, 160, 140)",
+                              "backgroundColor": "rgb(255, 253, 248)"},
+    ".add .asked .outlined svg": {"color": "rgb(46, 107, 94)"},
+    ".add .add-note": {"fontSize": "13px", "minHeight": "21px", "color": "rgb(74, 82, 96)"},
+}
+
+
+def one(ws, url, path):
+    """The model suggests a translation for the one term in the form."""
+    async def models(**kw):
+        return ["qwen3:4b-instruct", "other:4b"]
+
+    async def chat(*args):
+        return "Mock reply."
+
+    ollama_service.list_models = models
+    ollama_service.chat_with_context = chat
+    first, other = "qwen3:4b-instruct", "other:4b"
+    ASK, FOUND_TEXT = "پیشنهاد معادل", "پیشنهاد مدل است."
+    b = Glossary(ws, url, path)
+    button = "document.querySelector('.asked button')"
+    target = "document.querySelectorAll('.add input')[1]"
+
+    def asks(label, enabled=True):
+        b.check(f"{button}?.innerText.trim() === '{label}' && {button}.disabled === {str(not enabled).lower()}")
+
+    def holds(text):
+        b.check(f"{target}?.value === {json.dumps(text)}")
+
+    def running(model, times):
+        wait(lambda: len(suggested) == times and suggested[-1][0] == model)
+
+    def free():
+        wait(lambda: not model_queue._busy and not model_queue._background and not model_queue._foreground)
+
+    def fresh():
+        for state in (suggested, abandoned, examples):
+            state.clear()
+
+    # A word of the page, its suggestion, a change by the user, and only then the glossary.
+    b.press("متن")
+    b.check("!!document.querySelector('.origin .reading-src')")
+    b.js("""(() => {const e = document.querySelector('.origin .reading-src'), range = document.createRange();
+        range.setStart(e.firstChild, 0); range.setEnd(e.firstChild, 14);
+        getSelection().removeAllRanges(); getSelection().addRange(range);
+        e.dispatchEvent(new MouseEvent('mouseup', {bubbles: true}))})()""")
+    b.press("به واژه‌نامه", "document.querySelector('.quick-look')")
+    asks(ASK)
+    b.js("document.activeElement.blur()")
+    assert differences(b, ONE_DESIGN) == [], differences(b, ONE_DESIGN)
+    b.shot("one-ready")
+    slow[:] = ["suggest"]
+    b.js(f"{button}.focus()")
+    b.key("Enter")
+    asks("توقف")
+    b.says("در حال پیشنهاد معادل… اگر خودتان بنویسید، پیشنهاد کنار می‌رود.", ".add-note")
+    b.shot("one-asking")
+    b.dark(True)
+    b.shot("one-asking-dark")
+    b.dark(False)
+    b.js(f"{button}.focus()")
+    slow.clear()
+    holds("معادل 14")
+    b.says(FOUND_TEXT, ".add-note")
+    asks(ASK, False)
+    assert examples == ["Mirela Ashdown kept every first version in a locked drawer."], examples
+    assert b.stored() == {}
+    b.check(f"document.activeElement === {target} && {target}.selectionStart === 0 && {target}.selectionEnd === 8")
+    b.shot("one-arrived")
+    b.fill(target, "میرلا اشداون")
+    b.silent(FOUND_TEXT, ".add")
+    b.key("Enter")
+    b.lists("Mirela Ashdown")
+    b.check("!document.querySelector('.add')")
+    assert b.stored()["Mirela Ashdown"].target == "میرلا اشداون"
+    free()
+    print("selected word, suggestion, change and approval OK", flush=True)
+
+    # A typed word. The button never works without a word or over the user's text.
+    b.press("افزودن اصطلاح")
+    asks(ASK, False)
+    b.fill("document.querySelector('.add input')", "Mirela Ashdown")
+    asks(ASK, False)  # it is in the list already
+    b.fill("document.querySelector('.add input')", "lamp")
+    b.fill(target, "x")
+    asks(ASK, False)
+    b.fill(target, "")
+    fresh()
+    b.press(ASK)
+    holds("معادل 4")
+    assert examples == [""]
+    # Typing, another word, another selection and stopping all drop the request.
+    b.fill(target, "")
+    slow[:] = ["suggest"]
+    drops = [lambda: b.fill(target, "چراغ"), lambda: b.fill("document.querySelector('.add input')", "lantern"),
+             lambda: b.press("توقف")]
+    for i, drop in enumerate(drops):
+        fresh()
+        b.press(ASK)
+        running(first, 1)
+        drop()
+        free()
+        assert len(abandoned) == 1
+        time.sleep(.2)
+        holds("چراغ" if i == 0 else "")
+        asks(ASK, i != 0)
+        b.fill(target, "")
+    print("the user's text goes first OK", flush=True)
+
+    # No usable answer, Ollama off, a failed request; then the next try works.
+    slow.clear()
+    unusable.append(1)
+    b.press(ASK)
+    b.says("پیشنهادی نیامد. خودتان بنویسید یا دوباره تلاش کنید.", ".add-note.bad")
+    asks("تلاش دوباره")
+    unusable.clear()
+    down.append(1)
+    b.press("تلاش دوباره")
+    b.says("ارتباط با Ollama برقرار نشد. در ترمینال ollama serve را اجرا کنید.", ".add-note.bad")
+    b.shot("one-failed")
+    for dark in (True, False):
+        b.dark(dark)
+        assert not b.js(CONTRAST.replace("ROOT", ".add")), b.js(CONTRAST.replace("ROOT", ".add"))
+        for width in (1440, 1001, 700, 390):
+            b.size(width)
+            outside = b.js("""Array.from(document.querySelectorAll('.add *')).filter(e => {
+                const r = e.getBoundingClientRect(); return r.width && (r.left < -1 || r.right > innerWidth + 1)}).length""")
+            assert outside == 0 and b.js("document.documentElement.scrollWidth <= innerWidth"), (width, outside)
+            b.shot(f"one-failed-{'dark' if dark else 'light'}-{width}")
+        b.size(1440, 960)
+    down.clear()
+    replies["/terms/translate"] = 503
+    b.press("تلاش دوباره")
+    b.says("test-failure", ".add-note.bad")
+    replies.clear()
+    b.press("تلاش دوباره")
+    holds("معادل 7")
+    # A failure to add is not hidden by the note about the suggestion.
+    replies["/terms"] = 503
+    b.press("افزودن و تأیید")
+    b.says("test-failure", ".add-note.bad")
+    holds("معادل 7")
+    replies.clear()
+    b.fill(target, "")
+    print("failures and trying again OK", flush=True)
+
+    # Another model and back, reading meanwhile, another language, closing the form, leaving the book.
+    fresh()
+    slow[:] = ["suggest"]
+    b.press(ASK)
+    running(first, 1)
+    b.model(other)
+    running(other, 2)
+    b.model(first)
+    running(first, 3)
+    assert [model for model, _ in abandoned] == [first, other], abandoned
+    b.section("خواندن")
+    slow.clear()
+    free()
+    b.glossary()
+    holds("معادل 7")
+    b.fill(target, "")
+
+    def leave(action):
+        fresh()
+        slow[:] = ["suggest"]
+        b.press(ASK)
+        running(first, 1)
+        action()
+        free()
+        assert len(abandoned) == 1
+        slow.clear()
+
+    leave(lambda: b.language("de"))
+    b.language("fa")
+    asks(ASK)
+    holds("")
+    assert len(suggested) == 1  # coming back does not start it again
+    leave(lambda: b.press("انصراف", "document.querySelector('.add')"))
+    b.press("افزودن اصطلاح")
+    b.silent("در حال پیشنهاد", ".add")
+    b.fill("document.querySelector('.add input')", "lamp")
+
+    # In the queue behind the reader's own translation, and out of it again.
+    async def hold():
+        async with model_queue.slot():
+            while "hold" in slow:
+                await asyncio.sleep(.02)
+
+    fresh()
+    slow[:] = ["hold"]
+    wait(lambda: running_loop)
+    work = asyncio.run_coroutine_threadsafe(hold(), running_loop[0])
+    b.press(ASK)
+    wait(lambda: model_queue._foreground)
+    b.press("توقف")
+    wait(lambda: all(waiter.done() for waiter in model_queue._foreground))
+    slow.clear()
+    work.result(3)
+    free()
+    assert not suggested
+
+    def library():
+        b.js("document.querySelector('#return-library').click()")
+        b.press("بازگشت بدون ذخیره", LEAVE)
+        b.in_library()
+
+    leave(library)
+    print("other models, language, closing and leaving free the model OK", flush=True)
+
+
 PLACES_DESIGN = {
     ".glossary .stale": {"minHeight": "32px", "marginTop": "2px", "fontSize": "12.5px", "color": "rgb(107, 90, 46)",
                          "borderRadius": "8px"},
@@ -1127,7 +1349,7 @@ async def remember_loop(*args, original=browser_memory.warm_up, **kwargs):
 
 browser_memory.warm_up = remember_loop
 
-PARTS = dict(manual=manual, exits=exits, scan=scan, suggest=suggestions, mismatch=mismatch, finish=finish)
+PARTS = dict(manual=manual, exits=exits, scan=scan, suggest=suggestions, one=one, mismatch=mismatch, finish=finish)
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
@@ -1135,7 +1357,7 @@ if __name__ == "__main__":
     if unknown := set(chosen) - set(PARTS):
         sys.exit("Unknown part: " + ", ".join(unknown))
     for name in chosen:
-        for state in (asked, abandoned, page.refining, slow, down, replies, read, suggested):
+        for state in (asked, abandoned, page.refining, slow, down, replies, read, suggested, examples, unusable):
             state.clear()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
             run(Path(temp), PARTS[name])

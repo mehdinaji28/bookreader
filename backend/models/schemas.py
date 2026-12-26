@@ -41,6 +41,11 @@ class TermSuggest(BaseModel):
     model: str | None = None  # None: DEFAULT_MODEL from backend/.env
 
 
+class TermTranslate(TermSuggest):
+    source: str
+    text: str = ""  # the paragraph the term was selected in
+
+
 class TermChange(BaseModel):
     action: Literal["approve", "save", "reject", "restore"]
     revision: StrictInt

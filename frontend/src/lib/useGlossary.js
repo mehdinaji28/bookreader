@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import { addTerm, changeTerm, errorMessage, getMismatches, getTerms, streamTerms } from '../services/api';
 
 const EMPTY_FORM = { source: '', target: '' };
@@ -36,6 +36,40 @@ export function useMismatches({ docId, language, terms, shown }) {
     of: term => (answer?.versions.has(term.id + ':' + term.revision) ? answer.mismatches[term.id] : undefined),
     error: versions ? error : '',
     retry: () => setAttempt(n => n + 1),
+  };
+}
+
+// The model's suggestion for the term in the form. It goes into the field and is not saved.
+// Leaving the book, stopping, another language or any typing drops the request, and the
+// backend frees the model with it. Another model is asked again.
+export function useSuggestion({ docId, language, model, onAnswer }) {
+  const [ask, setAsk] = useState(null); // { source, text, state: 'asking' | 'arrived' | 'failed', target, message }
+  const [shown, setShown] = useState(language);
+  if (shown !== language) {
+    setShown(language);
+    setAsk(null);
+  }
+  const deliver = useEffectEvent(onAnswer);
+  const asking = ask?.state === 'asking' ? ask : null;
+  useEffect(() => {
+    if (!asking) return undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { source, text } = asking;
+    streamTerms(docId, 'translate', { source, text, target_lang: language, model }, signal, () => {}).then(last => {
+      if (signal.aborted) return;
+      if (last.type === 'error') throw new Error(last.message);
+      if (!last.target) throw new Error('پیشنهادی نیامد. خودتان بنویسید یا دوباره تلاش کنید.');
+      deliver(last.target, () => setAsk({ source, state: 'arrived', target: last.target }));
+    }).catch(err => {
+      if (!signal.aborted) setAsk({ source, state: 'failed', message: errorMessage(err) });
+    });
+    return () => controller.abort();
+  }, [asking, docId, language, model]);
+  return {
+    ask,
+    start: (source, text = '') => setAsk({ source, text, state: 'asking' }),
+    cancel: () => setAsk(null),
   };
 }
 
@@ -279,6 +313,7 @@ export default function useGlossary({ docId, language, model, visible }) {
   return {
     terms: lists[language], loadError, reload: () => setAttempt(n => n + 1),
     drafts, type, form: forms[language] ?? EMPTY_FORM, setForm, busy, problem, act, add,
+    clearFormProblem: () => setProblem(old => (old?.id === 'form' ? null : old)),
     work, progress, outcome, listed, missing, start, stop,
     hasUnsavedEdits: () => inFlight.current.size + typed().length + unsaved().length > 0,
     saveEdits,

@@ -363,7 +363,8 @@ export async function changeTerm(docId, id, body) {
   return data;
 }
 
-// `kind` is 'scan' (read the whole book, no model) or 'suggest' (ask the model).
+// `kind` is 'scan' (read the whole book, no model), 'suggest' (ask the model for every empty
+// term) or 'translate' (ask it for one term, without saving).
 export function streamTerms(docId, kind, body, signal, receive) {
   return streamEvents(`/api/document/${docId}/terms/${kind}`, body, signal, receive, {
     start: 'این کار شروع نشد.', cut: 'ارتباط با برنامه پیش از پایان کار قطع شد.',

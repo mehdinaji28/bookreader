@@ -257,7 +257,7 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     // Text without a translation shows its source, also in the place of the translation.
     const row = rows.find(r => r.paragraph_id === event.target.closest('[data-pid]')?.dataset.pid);
     const translated = Boolean(row?.text && event.target.closest('.destination') && !event.target.closest('.reading-src'));
-    onSelect(text, translated);
+    onSelect(text, translated, row?.source);
   }
 
   function resume(row) {

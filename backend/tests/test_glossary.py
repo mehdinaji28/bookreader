@@ -581,6 +581,8 @@ def test_suggest_request_describes_the_batch(client, tmp_path, mock_ollama):
     assert body["model"] == MODEL and body["keep_alive"] == "30m"
     assert body["options"]["num_ctx"] == ollama_service.NUM_CTX
     assert "Persian" in body["prompt"] and "About drift score." in body["prompt"]
+    # Without this sentence qwen3:4b-instruct wrote {"term": "…"} as the translation, 12 times of 12.
+    assert "Each value is a string that holds only the translated term." in body["prompt"]
     keys = list(json.loads(body["prompt"].splitlines()[-1]))
     assert body["format"]["required"] == keys and body["format"]["additionalProperties"] is False
 
@@ -605,8 +607,9 @@ def test_suggest_tells_the_model_the_kind_of_each_term(client, tmp_path, mock_ol
     "not json", "[]", '{"other": "معادل"}', lambda key: {key: 5}, lambda key: {key: "  "}, lambda key: {key: "Лантерн"},
     lambda key: {key: "پیمان лан"}, lambda key: {key: "灯笼"}, lambda key: {key: "لانtern"},
     lambda key: {key: "drift score"}, lambda key: {key: "ب" * 300}, lambda key: {key: "123"},
+    lambda key: {key: '{"term": "امتیاز"}'}, lambda key: {key: '{"term": "امتیاز'},
 ], ids=["text", "list", "unknown-key", "number", "blank", "cyrillic", "mixed", "chinese", "mixed-word",
-        "untranslated", "long", "digits"])
+        "untranslated", "long", "digits", "json", "cut-json"])
 def test_suggest_unusable_answers_are_not_saved(client, tmp_path, mock_ollama, reply):
     url, doc = setup_book(client, tmp_path)
     number = insert(doc, "drift score")
@@ -809,6 +812,125 @@ def test_suggest_dropped_request_frees_the_model(client, tmp_path, mock_ollama, 
         task = asyncio.create_task(consume())
         await asyncio.sleep(.8)
         assert len(received) == 2 and len(batches) == (where == "model")
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if hold:
+            await hold.__aexit__(None, None, None)
+        return await asyncio.wait_for(ollama_service.chat_with_context("Hello", "?"), 2)
+
+    assert asyncio.run(asyncio.wait_for(run(), 10)) == "پاسخ کامل مدل."
+
+
+# ─── Task 12: one suggestion for the term in the form ───────
+
+def translate_term(client, url, source, **body):
+    response = client.post(url + "/terms/translate", json={"source": source, **body})
+    assert response.status_code == 200, response.text
+    return [json.loads(line) for line in response.text.splitlines() if line]
+
+
+def test_one_suggestion_is_returned_and_not_saved(client, tmp_path, mock_ollama):
+    url, doc = setup_book(client, tmp_path)
+    insert(doc, "Harrow")
+    before = terms(client, url)
+    seen = []
+    suggester(mock_ollama, lambda items, body: seen.append(body) or dict.fromkeys(items, " «امتیاز انحراف». "))
+    text = "The first run was slow. We watched the  Drift Score\nall night. Then it stopped."
+    assert translate_term(client, url, "  drift   score ", text=text, model=MODEL) == [
+        {"type": "done", "target": "امتیاز انحراف"}]
+    body, = seen
+    (entry,) = json.loads(body["prompt"].splitlines()[-1]).values()
+    assert entry == {"term": "drift score", "kind": "phrase", "example": "We watched the Drift Score all night."}
+    assert body["model"] == MODEL and 0 < body["options"]["num_predict"] <= 200
+    assert terms(client, url) == before
+
+
+@pytest.mark.parametrize("text", ["", "Another paragraph."])
+def test_one_suggestion_without_a_matching_text_has_no_example(client, tmp_path, mock_ollama, text):
+    url, _ = setup_book(client, tmp_path)
+    seen = []
+    suggester(mock_ollama, lambda items, body: seen.append(body) or persian(items))
+    translate_term(client, url, "a+b (c)", text=text)
+    (entry,) = json.loads(seen[0]["prompt"].splitlines()[-1]).values()
+    assert entry["term"] == "a+b (c)" and entry["example"] == ""
+
+
+@pytest.mark.parametrize("reply", ["not json", lambda key: {key: "Лантерн"}, lambda key: {key: "drift score"}],
+                         ids=["text", "cyrillic", "untranslated"])
+def test_one_suggestion_that_is_unusable_is_empty(client, tmp_path, mock_ollama, reply):
+    url, _ = setup_book(client, tmp_path)
+    suggester(mock_ollama, lambda items, body: reply(*items) if callable(reply) else reply)
+    assert translate_term(client, url, "drift score") == [{"type": "done", "target": ""}]
+
+
+def test_one_suggestion_refuses_bad_requests(client, tmp_path, mock_ollama):
+    url, _ = setup_book(client, tmp_path)
+    batches = suggester(mock_ollama, persian)
+    for body, status in (({"source": "  "}, 400), ({"source": "x" * 121}, 400),
+                         ({"source": "lamp", "target_lang": "xx"}, 422)):
+        assert client.post(url + "/terms/translate", json=body).status_code == status, body
+    assert client.post("/api/document/absent/terms/translate", json={"source": "lamp"}).status_code == 404
+    assert batches == []
+
+
+def test_one_suggestion_reports_what_went_wrong(client, tmp_path, mock_ollama):
+    url, _ = setup_book(client, tmp_path)
+    suggester(mock_ollama, persian)
+    event, = translate_term(client, url, "lamp", model="absent:7b")
+    assert event["type"] == "error" and "ollama pull absent:7b" in event["message"]
+
+    def refuse(request):
+        raise httpx.ConnectError("refused")
+
+    mock_ollama(refuse)
+    ollama_service._models_cache = None
+    event, = translate_term(client, url, "lamp")
+    assert event["type"] == "error" and "ollama serve" in event["message"]
+
+
+def test_one_suggestion_goes_before_the_background_work(client, tmp_path, mock_ollama):
+    """The user waits for this one, so it passes the long list of suggestions."""
+    from services.glossary import suggest_term
+    _, doc = setup_book(client, tmp_path)
+    many(doc, 24)
+
+    async def run():
+        waiting = []
+
+        async def answer(items, body):
+            if not waiting:
+                waiting.append(asyncio.create_task(anext(suggest_term("lamp", "", "fa", None))))
+                await asyncio.sleep(.05)
+            return persian(items)
+
+        batches = suggester(mock_ollama, answer)
+        assert [e async for e in suggestions(doc)][-1]["type"] == "done"
+        assert (await waiting[0])["target"]
+        return [b if b == ["lamp"] else len(b) for b in batches]
+
+    assert asyncio.run(asyncio.wait_for(run(), 10)) == [8, ["lamp"], 8, 8]
+
+
+@pytest.mark.parametrize("where", ["queue", "model"])
+def test_one_suggestion_dropped_request_frees_the_model(client, tmp_path, mock_ollama, where):
+    from services.glossary import suggest_term
+
+    async def run():
+        async def answer(items, body):
+            await asyncio.Event().wait()
+
+        batches = suggester(mock_ollama, answer)
+        hold = ollama_service.model_queue.slot() if where == "queue" else None
+        if hold:
+            await hold.__aenter__()
+
+        async def consume():
+            async for _ in main._moving(suggest_term("lamp", "", "fa", None)):
+                pass
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(.3)
+        assert len(batches) == (where == "model")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         if hold:

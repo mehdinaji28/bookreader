@@ -357,9 +357,9 @@ export default function App() {
     reader.current.show(id, page);
   };
 
-  const addToGlossary = ({ text, translated }) => {
+  const addToGlossary = ({ text, translated, paragraph }) => {
     flushSync(() => showSection('glossary'));
-    glossary.current.compose(translated ? { target: text } : { source: text });
+    glossary.current.compose(translated ? { target: text } : { source: text, paragraph });
   };
 
   // ─── Chat handlers ───────────────────────────────────────
@@ -382,18 +382,19 @@ export default function App() {
     setShortcuts(false);
   };
 
-  const handleTextSelect = async (text, translated) => {
+  const handleTextSelect = async (text, translated, paragraph) => {
     if (!text) return;
     lookupRequest.current?.abort();
     const controller = new AbortController();
     lookupRequest.current = controller;
-    setLookup({ text, translated });
+    const selected = { text, translated, paragraph };
+    setLookup(selected);
     try {
       const result = await chatWithAI(text, QUICK_LOOK_QUESTION, pageData?.text || '', selectedModel, controller.signal);
       if (!result.answer?.trim()) throw new Error('پاسخی دریافت نشد.');
-      if (!controller.signal.aborted) setLookup({ text, translated, answer: result.answer });
+      if (!controller.signal.aborted) setLookup({ ...selected, answer: result.answer });
     } catch (err) {
-      if (!controller.signal.aborted) setLookup({ text, translated, error: errorMessage(err) });
+      if (!controller.signal.aborted) setLookup({ ...selected, error: errorMessage(err) });
     }
   };
 
@@ -558,7 +559,7 @@ export default function App() {
 
           {lookup && (
             <QuickLook lookup={lookup} onClose={closeLookup}
-              onRetry={() => handleTextSelect(lookup.text, lookup.translated)}
+              onRetry={() => handleTextSelect(lookup.text, lookup.translated, lookup.paragraph)}
               onGlossary={() => addToGlossary(lookup)}
               onContinue={() => {
                 setSelectedText(lookup.text);

@@ -85,7 +85,12 @@
 .glossary .add label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600 }
 .glossary .add > div { display: flex; align-items: center; gap: 8px }
 .glossary .add .primary { min-width: 0 }
-.glossary .add-problem { grid-column: 1 / -1; font-size: 13px; color: var(--danger) }
+.glossary .add .asked { flex-direction: column; align-items: stretch; gap: 6px; min-width: 0 }
+.glossary .asked > div { display: flex; gap: 8px }
+.glossary .asked .outlined { flex-shrink: 0; justify-content: center; min-width: 132px }
+.glossary .add-note { grid-column: 1 / -1; min-height: 21px; font-size: 13px; line-height: 1.6; color: var(--ink-2) }
+.glossary .add-note.bad { color: var(--danger) }
+.glossary .add-note code { font-family: var(--font-mono); font-size: 12.5px }
 .glossary-alert {
   padding: 10px 22px; border-bottom: 1px solid var(--danger-line); background: var(--danger-soft);
   color: var(--danger); font-size: 13.5px; line-height: 1.9;
