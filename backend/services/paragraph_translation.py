@@ -86,8 +86,9 @@ class ParagraphTranslation:
 
     async def _generate(self, p, key, req):
         terms = await run_in_threadpool(self.glossary.read, key.language)
+        subject = await run_in_threadpool(self.glossary.storage.subject)
         if p.kind == "table":
-            return await translate_table(p.cells, key.language, req.model, req.background, terms)
+            return await translate_table(p.cells, key.language, req.model, req.background, terms, subject)
         terms = select_terms(p.text, terms)
         active = await run_in_threadpool(self.repo.read, key)
         draft = active.partial if req.action == "resume" else ""
@@ -100,6 +101,8 @@ class ParagraphTranslation:
             if (previous.get("prompt") != PROMPT_VERSION or previous.get("options") != options
                     or previous.get("model") != model):
                 raise ValueError("مدل یا تنظیمات تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
+            if previous.get("subject") != subject:
+                raise ValueError("موضوع کتاب تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
             # One paragraph never mixes the old and the new translation of a term.
             if previous.get("glossary", {}) != terms:
                 raise ValueError("واژه‌نامهٔ این بند تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
@@ -118,12 +121,15 @@ class ParagraphTranslation:
             attempt = {"model": usage.model or model, "prompt": PROMPT_VERSION, "options": options}
             if terms:
                 attempt["glossary"] = terms
+            if subject:
+                attempt["subject"] = subject
             await run_in_threadpool(self.repo.checkpoint, key, current, attempt, active.revision)
 
         try:
             async for token in ollama.stream_translate(
                 p.text, key.language, model, before, after, prefix,
-                usage=usage, paragraph=True, background=req.background, glossary=terms
+                usage=usage, paragraph=True, background=req.background, glossary=terms,
+                subject=subject
             ):
                 suffix += token
                 current = join_partial(prefix, suffix)
@@ -254,8 +260,10 @@ class ParagraphTranslation:
     async def _refine(self, p, req, draft, disconnected):
         model = await ollama._resolve_model(req.model)
         terms = select_terms(p.text, await run_in_threadpool(self.glossary.read, req.target_lang))
+        subject = await run_in_threadpool(self.glossary.storage.subject)
         task = asyncio.create_task(ollama.refine_translation(
-            p.text, draft, req.target_lang, model, strict=True, glossary=terms))
+            p.text, draft, req.target_lang, model, strict=True, glossary=terms,
+            subject=subject))
         self.refinements.add(task)
         try:
             while not task.done():

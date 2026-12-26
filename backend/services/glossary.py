@@ -573,9 +573,10 @@ async def suggest_terms(store, language, model):
             if not batch:
                 break
             tried.update(t.id for t in batch)
+            subject = await run_in_threadpool(store.storage.subject)
             answer = await ollama.suggest_translations(
                 {f"t{i}": {"term": t.source, "example": t.example or ""} for i, t in enumerate(batch)},
-                language, model)
+                language, model, subject=subject)
             good = [(t, usable_suggestion(t.source, answer.get(f"t{i}"), language)) for i, t in enumerate(batch)]
             saved = await run_in_threadpool(store.save_suggestions, [(t.id, t.revision, v) for t, v in good if v])
             failed = [t.id for t, v in good if not v]
@@ -589,7 +590,7 @@ async def suggest_terms(store, language, model):
         yield dict(type="done", done=len(ids), total=len(ids), missing=missing)
 
 
-async def suggest_term(source, text, language, model):
+async def suggest_term(source, text, language, model, subject=None):
     """One suggestion for the term in the form. Nothing is saved: the user edits and approves it.
 
     `text` is the paragraph the term was selected in. Its sentence shows the model the meaning.
@@ -602,7 +603,7 @@ async def suggest_term(source, text, language, model):
         example = _example(text, place.start()) if place else ""
         model = await ollama._resolve_model(model)
         answer = await ollama.suggest_translations(
-            {"t0": {"term": source, "example": example}}, language, model, background=False)
+            {"t0": {"term": source, "example": example}}, language, model, background=False, subject=subject)
         yield dict(type="done", target=usable_suggestion(source, answer.get("t0"), language) or "")
     except Exception as exc:
         yield _suggestion_error(exc)

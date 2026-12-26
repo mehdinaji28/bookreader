@@ -8,6 +8,10 @@ class ReadingPosition(BaseModel):
     paragraph_id: str | None = None
 
 
+class SubjectRequest(BaseModel):
+    subject: str | None  # None clears it
+
+
 class ParagraphRequest(BaseModel):
     page: int | None = None
     paragraph_id: str | None = None
@@ -94,6 +98,7 @@ class DocumentInfo(BaseModel):
     reading_percent: float | None = None
     last_page: int | None = None
     last_paragraph_id: str | None = None
+    subject: str | None = None
     document_id: str
     filename: str
     total_pages: int

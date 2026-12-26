@@ -25,7 +25,7 @@ from db.translations import SQLiteRepository
 from models.schemas import (
     TranslateRequest, RefineRequest, ChatRequest,
     TranslateResponse, ChatResponse, DocumentInfo, LibraryBook,
-    ParagraphRequest, VersionRequest, ReadingPosition, WarmRequest,
+    ParagraphRequest, VersionRequest, ReadingPosition, WarmRequest, SubjectRequest,
     TermRequest, TermChange, TermScan, TermSuggest, TermTranslate,
 )
 from services import ollama_service, pdf_service, docx_service, epub_service
@@ -34,6 +34,7 @@ from services.paragraph_index import ParagraphIndex
 from services.translation_manager import TranslationManager
 from services.paragraph_translation import ParagraphTranslation
 from services.progress import ReadingProgress
+from services.subjects import SUBJECTS
 
 # ─── App Setup ────────────────────────────────────────────────
 
@@ -276,6 +277,24 @@ async def get_document_info(doc_id: str):
         total_pages=doc["total_pages"],
         file_type=doc["type"],
     )
+
+
+@app.get("/api/subjects")
+async def get_subjects():
+    """The subjects a book can have, in the order of the menu."""
+    return {"subjects": [{"key": key, "name": name} for key, (name, _) in SUBJECTS.items()]}
+
+
+@app.post("/api/document/{doc_id}/subject")
+async def set_subject(doc_id: str, req: SubjectRequest):
+    storage = _session(doc_id)["storage"]
+    if req.subject is not None and req.subject not in SUBJECTS:
+        raise HTTPException(422, "این موضوع در فهرست نیست.")
+    try:
+        await run_in_threadpool(storage.set_subject, req.subject)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    return {"subject": req.subject}
 
 
 @app.post("/api/document/{doc_id}/release")
@@ -537,13 +556,14 @@ async def suggest(doc_id: str, req: TermSuggest):
 @app.post("/api/document/{doc_id}/terms/translate")
 async def translate_term(doc_id: str, req: TermTranslate):
     """A suggestion for the term being added. A stream, so that dropping the request stops the model."""
-    _session(doc_id)
+    storage = _session(doc_id)["storage"]
     _known_language(req.target_lang)
     try:
         source = clean_source(req.source)
+        subject = await run_in_threadpool(storage.subject)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    events = suggest_term(source, req.text, req.target_lang, req.model)
+    events = suggest_term(source, req.text, req.target_lang, req.model, subject)
     return StreamingResponse(_moving(events), media_type="application/x-ndjson")
 
 

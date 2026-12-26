@@ -46,6 +46,18 @@ def insert(doc, source, *, language="fa", target="", state="candidate", origin="
         return row.id
 
 
+def old_storage(db):
+    """A registered book in a database of an earlier version. The models may already
+    have columns that its tables do not have."""
+    from sqlalchemy import text
+    from db.documents import DocumentStore
+    with db.session(write=True) as session:
+        session.execute(text("insert into books (id, fingerprint, name, format) values (1, 'abc', 'a.pdf', 'pdf')"))
+        session.execute(text("insert into structures (id, book_id, structure_version, total_pages) values (1, 1, 1, 1)"))
+        session.execute(text("insert into uploads (doc_id, book_id, extension) values ('copy', 1, '.pdf')"))
+    return DocumentStore(db, 1, 1)
+
+
 # ─── Task 1: table and API ───────────────────────────────────
 
 def test_store_added_term_is_approved_and_survives_a_restart(client, tmp_path):
@@ -164,14 +176,13 @@ def test_store_delete_book_removes_only_its_terms(client, tmp_path):
 
 
 def test_store_upgrade_from_0004_keeps_translations(tmp_path):
-    from db.documents import DocumentStore
     from db.engine import Database
     from db.glossary import Glossary
     from db.translations import SQLiteRepository
     from services.paragraphs import Paragraph, Source
     db = Database(tmp_path / "old.sqlite3")
     db.upgrade("0004")
-    storage, _ = DocumentStore.register(db, "copy", "abc", "a.pdf", ".pdf", 1, 1)
+    storage = old_storage(db)
     p = Paragraph("abc", ("pdf", 1, 0), "Hello there.", (Source(1, 0, 0, 12),), structure_version=1)
     storage.save_page(1, [p])
     key = TranslationKey.for_paragraph(p, "fa")

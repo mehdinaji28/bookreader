@@ -282,7 +282,7 @@ def test_quantity_repair_preserves_versions_and_progress(
     async def resolve(model):
         return "selected"
 
-    async def generate(text, language, model, *, usage, background, table_keys, glossary):
+    async def generate(text, language, model, *, usage, background, table_keys, glossary, subject):
         calls.append(json.loads(text))
         usage.finish({"done_reason": "stop"})
         if "r1c0" in table_keys:
@@ -317,7 +317,7 @@ def test_repair_only_invalid_cells_with_numbers_locked(client, tmp_path, monkeyp
     async def resolve(model):
         return "selected"
 
-    async def generate(text, language, model, *, usage, background, table_keys, glossary):
+    async def generate(text, language, model, *, usage, background, table_keys, glossary, subject):
         calls.append(json.loads(text))
         usage.finish({"done_reason": "stop"})
         if len(calls) == 1:
@@ -357,7 +357,7 @@ def test_output_limit_retries_groups_as_one_table(client, tmp_path, monkeypatch)
     async def resolve(model):
         return "selected"
 
-    async def generate(text, language, model, *, usage, background, table_keys, glossary):
+    async def generate(text, language, model, *, usage, background, table_keys, glossary, subject):
         calls.append(table_keys)
         usage.finish({"done_reason": "length" if len(calls) == 1 else "stop"})
         yield '{"partial":' if len(calls) == 1 else json.dumps(

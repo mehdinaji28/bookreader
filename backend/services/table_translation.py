@@ -112,7 +112,7 @@ def same_numbers(term):
     return source == target
 
 
-async def translate_table(grid, language, model, background, terms=()):
+async def translate_table(grid, language, model, background, terms=(), subject=None):
     model = await ollama._resolve_model(model)
     terms = list(filter(same_numbers, terms))
 
@@ -122,7 +122,7 @@ async def translate_table(grid, language, model, background, terms=()):
         parts = [part async for part in ollama.stream_translate(
             json.dumps(source, ensure_ascii=False), language, model,
             usage=usage, background=background, table_keys=list(source),
-            glossary=select_cell_terms(source.values(), terms),
+            glossary=select_cell_terms(source.values(), terms), subject=subject,
         )]
         # Only retry smaller groups if the model actually hit its output limit.
         if usage.done_reason == "length" and len(items) > 1:
