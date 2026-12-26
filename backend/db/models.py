@@ -100,3 +100,30 @@ class Translation(Base):
                                                  onupdate=func.current_timestamp())
     partial: Mapped[str | None]
     attempt: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
+
+class Term(Base):
+    """A name or phrase of a book and its translation in one target language."""
+    __tablename__ = "terms"
+    # Ids are never reused: a late request must not change another term.
+    __table_args__ = (
+        UniqueConstraint("book_id", "target_language", "key", name="uq_term"),
+        CheckConstraint("state IN ('candidate','approved','rejected')", name="valid_term_state"),
+        CheckConstraint("origin IN ('found','manual')", name="valid_origin"),
+        {"sqlite_autoincrement": True},
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    book_id: Mapped[int] = mapped_column(ForeignKey("books.id", ondelete="CASCADE"))
+    target_language: Mapped[str]
+    source: Mapped[str]
+    key: Mapped[str]
+    target: Mapped[str] = mapped_column(default="")
+    # The translation came from the model and the user has not touched it yet.
+    suggested: Mapped[bool] = mapped_column(Boolean, default=False)
+    state: Mapped[str]
+    origin: Mapped[str]
+    # Known only after the book was searched, so a manual term starts without them.
+    count: Mapped[int | None]
+    first_page: Mapped[int | None]
+    example: Mapped[str | None]
+    revision: Mapped[int]

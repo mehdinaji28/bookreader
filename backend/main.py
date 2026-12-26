@@ -7,6 +7,7 @@ import json
 import hashlib
 import uuid
 from contextlib import contextmanager, aclosing, asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 
 import httpx
@@ -19,13 +20,16 @@ import config
 from db.library import list_books, registered_copies
 from db.engine import Database, StorageError
 from db.documents import DocumentStore, delete_book
+from db.glossary import Glossary
 from db.translations import SQLiteRepository
 from models.schemas import (
     TranslateRequest, RefineRequest, ChatRequest,
     TranslateResponse, ChatResponse, DocumentInfo, LibraryBook,
     ParagraphRequest, VersionRequest, ReadingPosition, WarmRequest,
+    TermRequest, TermChange, TermScan, TermSuggest,
 )
 from services import ollama_service, pdf_service, docx_service, epub_service
+from services.glossary import TermConflict, scan_book, suggest_terms
 from services.paragraph_index import ParagraphIndex
 from services.translation_manager import TranslationManager
 from services.paragraph_translation import ParagraphTranslation
@@ -206,6 +210,7 @@ async def _attach(doc_id, copy_id, save_path, ext, saved, filename):
         "book_id": storage.book_id,
         "copy_id": copy_id,
         "storage": storage,
+        "glossary": Glossary(storage),
         "translations": repository,
         "translation_manager": manager,
         "reader": reader,
@@ -439,6 +444,89 @@ async def change_version(doc_id: str, paragraph_id: str, req: VersionRequest, re
             raise HTTPException(409, "روان‌سازی لغو شد.")
         except ValueError as exc:
             raise HTTPException(409, str(exc))
+
+
+# ─── Glossary ────────────────────────────────────────────────
+
+def _known_language(language):
+    if language not in ollama_service.SUPPORTED_LANGUAGES:
+        raise HTTPException(422, "زبان معتبر نیست.")
+
+
+async def _glossary_change(work, *args):
+    """A conflict also carries the term as it is now, so the list can show it."""
+    try:
+        return asdict(await run_in_threadpool(work, *args))
+    except TermConflict as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc), "term": asdict(exc.term)})
+    except KeyError:
+        raise HTTPException(404, "اصطلاح پیدا نشد.")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/document/{doc_id}/terms")
+async def read_terms(doc_id: str, target_lang: str = "fa"):
+    glossary = _session(doc_id)["glossary"]
+    _known_language(target_lang)
+    try:
+        return {"terms": await run_in_threadpool(glossary.read, target_lang)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.post("/api/document/{doc_id}/terms")
+async def add_term(doc_id: str, req: TermRequest):
+    glossary = _session(doc_id)["glossary"]
+    _known_language(req.target_lang)
+    return await _glossary_change(glossary.add, req.target_lang, req.source, req.target)
+
+
+async def _moving(source, pause=.5):
+    """One JSON object per line, and a blank line after each quiet `pause` in seconds.
+
+    Kaspersky was seen to hold back a stream that goes silent, so an event reached the
+    browser only with the next one. Closing the request also closes the work behind it.
+    """
+    waiting = None
+    async with aclosing(source) as events:
+        try:
+            while True:
+                waiting = waiting or asyncio.ensure_future(anext(events, None))
+                await asyncio.wait({waiting}, timeout=pause)
+                if not waiting.done():
+                    yield "\n"
+                    continue
+                event, waiting = waiting.result(), None
+                if event is None:
+                    return
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+        finally:
+            if waiting:
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+
+
+@app.post("/api/document/{doc_id}/terms/scan")
+async def scan_terms(doc_id: str, req: TermScan):
+    doc = _session(doc_id)
+    _known_language(req.target_lang)
+    events = scan_book(doc["paragraph_index"], doc["glossary"], req.target_lang)
+    return StreamingResponse(_moving(events), media_type="application/x-ndjson")
+
+
+@app.post("/api/document/{doc_id}/terms/suggest")
+async def suggest(doc_id: str, req: TermSuggest):
+    glossary = _session(doc_id)["glossary"]
+    _known_language(req.target_lang)
+    events = suggest_terms(glossary, req.target_lang, req.model)
+    return StreamingResponse(_moving(events), media_type="application/x-ndjson")
+
+
+@app.post("/api/document/{doc_id}/terms/{term_id}")
+async def change_term(doc_id: str, term_id: int, req: TermChange):
+    glossary = _session(doc_id)["glossary"]
+    return await _glossary_change(glossary.change, term_id, req.action, req.revision, req.target)
 
 
 @app.post("/api/translate", response_model=TranslateResponse)
