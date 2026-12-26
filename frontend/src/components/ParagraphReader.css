@@ -39,6 +39,22 @@
 .reading-dialog button.primary { color: var(--on-accent); background: var(--accent); border-color: transparent }
 .reading-dialog button:disabled { opacity: .5 }
 
+/* The quick look at selected text */
+.quick-look[open] { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 14px }
+.reading-dialog.quick-look { width: calc(100% - 32px); max-width: 440px; padding: 20px; border-radius: 14px }
+.quick-look h3 { font-size: 15px }
+.reading-dialog.quick-look .icon { width: 44px; height: 44px; padding: 0; border: 0; border-radius: 8px; color: var(--ink-2) }
+.quick-look > :not(h3, .icon) { grid-column: 1 / -1 }
+.quick-look .reading-excerpt { display: grid; gap: 14px; max-height: 40dvh; margin: 0 }
+.quick-look .quoted { font-family: var(--font-latin), var(--font-sans); font-size: 16px; line-height: 1.7 }
+.quick-look .answered { font-size: 14px; line-height: 1.95; color: var(--ink-body); white-space: normal }
+.quick-look .too-long { font-size: 12.5px; line-height: 1.8; color: var(--muted) }
+.quick-look .actions { display: flex; flex-wrap: wrap; gap: 8px }
+.reading-dialog.quick-look .actions button { height: 44px; padding: 0 14px; border-radius: 12px; font-size: 13.5px }
+.reading-dialog.quick-look .actions .primary { min-width: 132px; padding: 0 18px; font-size: 14px; font-weight: 600 }
+.reading-dialog.quick-look .actions .outlined { border-color: var(--field); font-weight: 600 }
+.reading-dialog.quick-look .actions .plain { padding: 0 12px; border-color: transparent; border-radius: 10px; color: var(--ink-2) }
+
 /* Top row, book, bottom bar */
 .paragraph-reader { container-type: inline-size; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px }
 .reader-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px }

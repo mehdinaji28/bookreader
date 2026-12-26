@@ -1,6 +1,6 @@
 """Run python backend/tests/browser_glossary.py after building frontend/dist.
 Requires Chrome (or TEST_CHROME), like browser_memory. Fake model, synthetic PDF,
-temporary storage. Add one part (manual, exits, scan, suggest) to run it alone; the
+temporary storage. Add one part (manual, exits, scan, suggest, mismatch, finish) to run it alone; the
 parts can run side by side. Set SHOTS to a folder to save screenshots.
 """
 import asyncio
@@ -20,6 +20,7 @@ from conftest import TEST_DOCS
 from pdf_fixtures import make_pdf
 from services import glossary as service, ollama_service
 from services.model_queue import model_queue
+from services.translation_repository import TranslationKey, Version
 
 LINES = [
     ["Mirela Ashdown kept every first version in a locked drawer.", "We asked Mirela Ashdown about the working draft."],
@@ -211,8 +212,8 @@ DESIGN = {
 }
 
 
-def differences(b):
-    return b.js(f"""Object.entries({json.dumps(DESIGN)}).flatMap(([where, wanted]) => {{
+def differences(b, design=None):
+    return b.js(f"""Object.entries({json.dumps(design or DESIGN)}).flatMap(([where, wanted]) => {{
         const style = getComputedStyle(document.querySelector(where));
         return Object.entries(wanted).filter(([name, value]) => style[name] !== value)
             .map(([name, value]) => `${{where}} ${{name}}: ${{style[name]}} instead of ${{value}}`)}})""")
@@ -807,6 +808,314 @@ def suggestions(ws, url, path):
     print("stop, other models and leaving free the model OK", flush=True)
 
 
+PLACES_DESIGN = {
+    ".glossary .stale": {"minHeight": "32px", "marginTop": "2px", "fontSize": "12.5px", "color": "rgb(107, 90, 46)",
+                         "borderRadius": "8px"},
+    ".glossary .places": {"margin": "10px 0px 4px", "padding": "6px", "borderRadius": "12px",
+                          "backgroundColor": "rgb(249, 247, 241)"},
+    ".glossary .places li": {"padding": "4px 10px", "gap": "12px"},
+    ".glossary .places p": {"fontSize": "13.5px", "color": "rgb(42, 47, 54)", "textOverflow": "ellipsis"},
+    ".glossary .places .go": {"height": "40px", "fontSize": "13px", "fontWeight": "600", "color": "rgb(46, 107, 94)"},
+}
+
+
+def mismatch(ws, url, path):
+    b = Glossary(ws, url, path)
+    index = b.doc()["paragraph_index"]
+    paragraphs = [p for n in range(1, 5) for p in index.page(n)]
+
+    def translate(number, text):
+        repo = b.doc()["paragraphs"].repo
+        key = TranslationKey.for_paragraph(paragraphs[number], "fa")
+        repo.save(key, Version(text), expected=repo.read(key).revision)
+
+    def stale(count):
+        return f"{persian(count)} بند ترجمه‌شده هنوز این معادل را ندارد"
+
+    b.doc()["glossary"].add("fa", "Harrow", "هَرو")
+    b.doc()["glossary"].add("fa", "Tobias Wren", "توبیاس رن")
+    translate(2, "در باران تا هارو قدم زدند.")
+    translate(3, "بعد هرو درهایش را بست و توبیاس‌رن رفت.")  # both are right, written another way
+    translate(6, "هیچ‌کس در هارو نامه را نخوانده بود.")
+    b.add_rows(["Mirela Ashdown"], target="میرلا اشداون")
+    b.glossary()
+    b.silent("هنوز این معادل را ندارد", ".glossary")
+    b.tab("تأییدشده", 2)
+    b.says(stale(2), ".glossary")
+    assert b.js("document.querySelectorAll('.stale').length") == 1
+    b.press(stale(2))
+    b.check("document.querySelector('.stale').ariaExpanded === 'true'")
+    assert b.js("Array.from(document.querySelectorAll('.places li')).map(e => e.innerText.replace(/\\s+/g, ' '))") == [
+        "صفحهٔ ۲ در باران تا هارو قدم زدند. رفتن به بند", "صفحهٔ ۴ هیچ‌کس در هارو نامه را نخوانده بود. رفتن به بند"]
+    b.js("document.activeElement.blur()")
+    assert differences(b, PLACES_DESIGN) == [], differences(b, PLACES_DESIGN)
+    b.shot("places")
+    b.dark(True)
+    b.shot("places-dark")
+    b.dark(False)
+    b.size(700)
+    b.shot("places-700")
+    b.size(1440, 960)
+    # While the translation is being changed the old count says nothing.
+    b.write("Harrow", "هارو")
+    b.check("!document.querySelector('.stale')")
+    b.in_row("Harrow", "برگرداندن")
+    b.says(stale(2), ".glossary")
+    b.write("Harrow", "هارو")
+    b.key("Enter")
+    b.says(stale(1), ".glossary")  # now the third one is the odd one out
+    b.write("Harrow", "هرو")
+    b.key("Enter")
+    b.says(stale(2), ".glossary")
+    print("counts follow the translations and the glossary OK", flush=True)
+
+    # To the paragraph: another page first, then the page that is open. Nothing typed is lost.
+    b.write("Tobias Wren", "ناتمام")
+    if not b.js("!!document.querySelector('.places')"):
+        b.press(stale(2))
+    b.press("رفتن به بند", "document.querySelectorAll('.places li')[1]")
+    b.check("document.querySelector('.paragraph-reader').checkVisibility()")
+    b.check("document.getElementById('page-number').value === '۴'")
+    pid = paragraphs[6].paragraph_id
+    b.check(f"document.activeElement.dataset.pid === '{pid}' && document.activeElement.classList.contains('active')")
+    b.check(f"document.querySelector('.pair.active').innerText.includes('هیچ‌کس در هارو')")
+    b.glossary()
+    b.value("Tobias Wren", "ناتمام")
+    b.press("رفتن به بند", "document.querySelectorAll('.places li')[1]")
+    b.check(f"document.activeElement.dataset?.pid === '{pid}'")
+    for name in ("یک‌درمیان", "فقط ترجمه", "کنار هم"):
+        b.mode(name)
+        b.glossary()
+        b.press("رفتن به بند", "document.querySelectorAll('.places li')[0]")
+        first = paragraphs[2].paragraph_id
+        b.check(f"document.activeElement.dataset?.pid === '{first}'")
+        b.glossary()
+        b.press("رفتن به بند", "document.querySelectorAll('.places li')[1]")
+        b.check(f"document.activeElement.dataset?.pid === '{pid}'")
+    print("to the paragraph and back OK", flush=True)
+
+    # Translating the paragraph again takes it off the list.
+    page.FA, fa = "در هرو خوانده نشد.", page.FA
+    b.page(4)
+    b.press("از اول")
+    b.press("ترجمهٔ دوباره", LEAVE)
+    b.says("در هرو خوانده نشد", ".pair.active")
+    page.FA = fa
+    b.glossary()
+    b.says(stale(1), ".glossary")
+    # A slow and a failed answer never block the list.
+    replies["/terms/mismatches"] = "gate"
+    b.section("خواندن")
+    b.glossary()
+    b.value("Tobias Wren", "ناتمام")
+    replies.clear()
+    b.says(stale(1), ".glossary")
+    replies["/terms/mismatches"] = 503
+    b.section("خواندن")
+    b.glossary()
+    b.says("بندهای ناهماهنگ بررسی نشدند. test-failure", ".glossary-alert")
+    b.lists("Harrow", "Tobias Wren") if b.sources()[0] == "Harrow" else b.lists("Tobias Wren", "Harrow")
+    replies.clear()
+    b.press("تلاش دوباره", "document.querySelector('.glossary-alert')")
+    b.check("!document.querySelector('.glossary-alert')")
+    b.says(stale(1), ".glossary")
+    # A long list shows the first ones and the number of the rest.
+    from db import glossary as store
+    store.PLACES, limit = 1, store.PLACES
+    translate(6, "در هارو خوانده نشد.")
+    b.section("خواندن")
+    b.glossary()
+    b.says(stale(2), ".glossary")
+    if not b.js("!!document.querySelector('.places')"):
+        b.press(stale(2))
+    b.says("و ۱ بند دیگر در ادامهٔ کتاب", ".places")
+    store.PLACES = limit
+    b.language("de")
+    b.check("!document.querySelector('.stale')")
+    print("new translation, slow and failed answers, long list OK", flush=True)
+
+
+LOOK_DESIGN = {
+    ".quick-look": {"maxWidth": "440px", "padding": "20px", "borderRadius": "14px", "backgroundColor": "rgb(255, 253, 248)"},
+    ".quick-look h3": {"fontSize": "15px"},
+    ".quick-look .icon": {"width": "44px", "height": "44px"},
+    ".quick-look .quoted": {"fontSize": "16px"},
+    ".quick-look .answered": {"fontSize": "14px", "color": "rgb(42, 47, 54)"},
+    ".quick-look .primary": {"height": "44px", "fontSize": "14px", "borderRadius": "12px", "color": "rgb(255, 253, 248)"},
+    ".quick-look .outlined": {"height": "44px", "fontSize": "13.5px", "borderTopColor": "rgb(169, 160, 140)"},
+}
+
+# The contrast of every visible text of the glossary with the nearest background below it.
+CONTRAST = """(() => {
+  const canvas = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
+  const rgba = colour => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = colour; canvas.fillRect(0, 0, 1, 1);
+    return Array.from(canvas.getImageData(0, 0, 1, 1).data); };
+  const light = c => c.slice(0, 3).map(v => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4)
+    .reduce((sum, v, i) => sum + v * [.2126, .7152, .0722][i], 0);
+  const bad = [];
+  for (const e of document.querySelectorAll('ROOT *')) {
+    if (!e.checkVisibility() || e.closest(':disabled')) continue;
+    const own = Array.from(e.childNodes).some(n => n.nodeType === 3 && n.textContent.trim()) || (e.matches('input') && e.value);
+    if (!own) continue;
+    let back = e; while (back && rgba(getComputedStyle(back).backgroundColor)[3] < 250) back = back.parentElement;
+    const [a, b] = [light(rgba(getComputedStyle(e).color)), light(rgba(getComputedStyle(back).backgroundColor))];
+    const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+    if (ratio < 4.5) bad.push(e.className + ' ' + e.innerText?.slice(0, 20) + ' ' + ratio.toFixed(2));
+  }
+  return bad;
+})()"""
+
+
+def finish(ws, url, path):
+    b = Glossary(ws, url, path)
+
+    async def chat(*args):
+        return "Mock reply."
+
+    ollama_service.chat_with_context = chat
+    look = "document.querySelector('.quick-look')"
+
+    def select(selector, start=0, end=None, index=0):
+        """Select part of the text of one element, as the mouse does."""
+        b.check(f"!!document.querySelectorAll({json.dumps(selector)})[{index}]")
+        b.js(f"""(() => {{const e = document.querySelectorAll({json.dumps(selector)})[{index}];
+            const walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT), nodes = [];
+            while (walk.nextNode()) nodes.push(walk.currentNode);
+            const range = document.createRange();
+            range.setStart(nodes[0], {start}); range.setEnd(nodes.at(-1), {end if end is not None else 'nodes.at(-1).length'});
+            getSelection().removeAllRanges(); getSelection().addRange(range);
+            e.dispatchEvent(new MouseEvent('mouseup', {{bubbles: true}}))}})()""")
+        b.check(f"!!{look}")
+
+    def fields(source, target):
+        b.check(f"""JSON.stringify(Array.from(document.querySelectorAll('.add input')).map(e => e.value))
+            === {json.dumps(json.dumps([source, target], ensure_ascii=False, separators=(",", ":")), ensure_ascii=False)}""")
+
+    b.press("متن")
+    b.press("ترجمهٔ صفحه")
+    b.done()
+    # From the source text into the field of the term.
+    select(".origin .reading-src", 0, 14)
+    b.says("Mirela Ashdown", ".quick-look .quoted")
+    b.says("Mock reply.", ".quick-look .answered")
+    assert differences(b, LOOK_DESIGN) == [], differences(b, LOOK_DESIGN)
+    b.shot("look")
+    b.dark(True)
+    b.shot("look-dark")
+    b.dark(False)
+    b.press("به واژه‌نامه", look)
+    b.check(f"{SHEET}.checkVisibility() && !{look}")
+    fields("Mirela Ashdown", "")
+    b.check("document.activeElement === document.querySelectorAll('.add input')[1]")
+    # From the translation into the field of the translation. The term stays.
+    b.section("خواندن")
+    select(".destination .reading-fa", 0, 5)
+    chosen = b.js(f"{look}.querySelector('.quoted').innerText")
+    b.press("به واژه‌نامه", look)
+    fields("Mirela Ashdown", chosen)
+    b.key("Enter")
+    b.check("!document.querySelector('.add')")
+    b.lists("Mirela Ashdown")
+    assert b.stored()["Mirela Ashdown"].target == chosen
+    # A term that exists already is shown by the form.
+    b.section("خواندن")
+    select(".origin .reading-src", 0, 14)
+    b.press("به واژه‌نامه", look)
+    b.says("این اصطلاح از قبل در فهرست هست.", ".add")
+    b.press("انصراف")
+    print("from the source and the translation into the form OK", flush=True)
+
+    # A sentence is too long for the glossary, and the button says why.
+    b.section("خواندن")
+    select(".origin .reading-src")
+    b.press("بستن", look)
+    b.check(f"!{look}")
+    long = "A sentence that goes on and on until nobody could ever call it a term of a glossary."
+    b.js(f"document.querySelector('.origin .reading-src').firstChild.data = {json.dumps(long)}")
+    select(".origin .reading-src")
+    b.check(f"{b.find('به واژه‌نامه', look).replace('!b.disabled', 'b.disabled')}?.getAttribute('aria-describedby')")
+    b.says("برای واژه‌نامه یک نام یا عبارت کوتاه انتخاب کنید، نه یک جملهٔ کامل.", ".quick-look")
+    b.shot("look-long")
+    b.key("Escape")
+    b.check(f"!{look}")
+    # The form counts as unsaved work on the way out, and the answer may still be on its way.
+    replies["/api/chat"] = "gate"
+    select(".origin .reading-src", 0, 10)
+    b.press("به واژه‌نامه", look)
+    fields("A sentence", "")
+    replies.clear()
+    b.section("خواندن")
+    b.js("document.querySelector('#return-library').click()")
+    b.check(f"!!{LEAVE}")
+    b.press("انصراف", LEAVE)
+    replies["/api/chat"] = 503
+    select(".origin .reading-src", 0, 10)
+    b.says("test-failure", ".quick-look")
+    b.press("به واژه‌نامه", look)
+    fields("A sentence", "")
+    replies.clear()
+    b.press("انصراف")
+    print("long text, slow and failed answers OK", flush=True)
+
+    # The delete question names the glossary.
+    b.js("document.querySelector('header [aria-haspopup=menu]').click()")
+    b.press("حذف این سند…", "document.querySelector('[role=menu]')")
+    b.says("واژه‌نامه", "[role=alertdialog]")
+    b.press("انصراف", LEAVE)
+
+    # Everything by keyboard, with a visible focus.
+    b.add_rows(["Harrow", "TMG"], target="معادل")
+    index = b.doc()["paragraph_index"]
+    repo = b.doc()["paragraphs"].repo
+    key = TranslationKey.for_paragraph(index.page(1)[0], "fa")
+    repo.save(key, Version("بدون معادل."), expected=repo.read(key).revision)
+    b.section("خواندن")
+    b.glossary()
+    b.tab("تأییدشده", 1)
+    b.says("۱ بند ترجمه‌شده هنوز این معادل را ندارد", ".glossary")
+    b.js("document.querySelector('.tabs button').focus()")
+    names = []
+    for _ in range(12):
+        name, ring = b.js("""(() => {const e = document.activeElement, s = getComputedStyle(e);
+            return [e.getAttribute('aria-label') || e.innerText || e.tagName,
+                    s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2]})()""")
+        if name.startswith("۱ بند") and "رفتن" not in "".join(names):
+            b.key("Enter")
+            b.check("!!document.querySelector('.places')")
+        if name.startswith("رفتن به بند"):
+            break
+        assert ring, ascii(name)
+        names.append(name)
+        b.key("Tab")
+    assert "معادل Mirela Ashdown" in names and name == "رفتن به بند در صفحهٔ ۱", names
+    b.key("Enter")
+    b.check("document.activeElement.dataset?.pid && document.querySelector('.paragraph-reader').checkVisibility()")
+    print("everything by keyboard OK", flush=True)
+
+    # Contrast and width in every tab, both themes and every width.
+    b.glossary()
+    b.press("افزودن اصطلاح")
+    for dark in (False, True):
+        b.dark(dark)
+        for width in (1440, 1000, 700, 390):
+            b.size(width)
+            for name in ("برای تأیید", "تأییدشده", "ردشده"):
+                b.tab(name)
+                time.sleep(.1)
+                bad = b.js(CONTRAST.replace("ROOT", ".glossary"))
+                assert not bad, (dark, width, ascii(name), bad)
+                outside = b.js("""Array.from(document.querySelectorAll('.glossary *')).filter(e => {
+                    const r = e.getBoundingClientRect(); return r.width && (r.left < -1 || r.right > innerWidth + 1)}).length""")
+                assert outside == 0 and b.js("document.documentElement.scrollWidth <= innerWidth"), (width, outside)
+                b.shot(f"finish-{'dark' if dark else 'light'}-{width}-{('new', 'ok', 'no')[('برای تأیید', 'تأییدشده', 'ردشده').index(name)]}")
+    b.section("خواندن") if b.js("innerWidth") > 1000 else b.size(1440, 960) or b.section("خواندن")
+    select(".origin .reading-src", 0, 6)
+    for dark in (True, False):
+        b.js(f"document.documentElement.classList.toggle('dark', {str(dark).lower()})")
+        assert not b.js(CONTRAST.replace("ROOT", ".quick-look")), b.js(CONTRAST.replace("ROOT", ".quick-look"))
+    print("contrast and widths in light and dark OK", flush=True)
+
+
 running_loop = []
 
 
@@ -818,7 +1127,7 @@ async def remember_loop(*args, original=browser_memory.warm_up, **kwargs):
 
 browser_memory.warm_up = remember_loop
 
-PARTS = dict(manual=manual, exits=exits, scan=scan, suggest=suggestions)
+PARTS = dict(manual=manual, exits=exits, scan=scan, suggest=suggestions, mismatch=mismatch, finish=finish)
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")

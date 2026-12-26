@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { flushSync } from 'react-dom';
 import { FiColumns, FiHelpCircle, FiMessageSquare } from 'react-icons/fi';
 import AppHeader from './components/AppHeader';
 import SideNav from './components/SideNav';
@@ -350,6 +351,17 @@ export default function App() {
     setSection(name);
   };
 
+  // Each section must be on the screen before something in it can get the focus.
+  const showPlace = ({ paragraph_id: id, page }) => {
+    flushSync(() => showSection('reading'));
+    reader.current.show(id, page);
+  };
+
+  const addToGlossary = ({ text, translated }) => {
+    flushSync(() => showSection('glossary'));
+    glossary.current.compose(translated ? { target: text } : { source: text });
+  };
+
   // ─── Chat handlers ───────────────────────────────────────
 
   const closeLookup = () => {
@@ -370,18 +382,18 @@ export default function App() {
     setShortcuts(false);
   };
 
-  const handleTextSelect = async (text) => {
+  const handleTextSelect = async (text, translated) => {
     if (!text) return;
     lookupRequest.current?.abort();
     const controller = new AbortController();
     lookupRequest.current = controller;
-    setLookup({ text });
+    setLookup({ text, translated });
     try {
       const result = await chatWithAI(text, QUICK_LOOK_QUESTION, pageData?.text || '', selectedModel, controller.signal);
       if (!result.answer?.trim()) throw new Error('پاسخی دریافت نشد.');
-      if (!controller.signal.aborted) setLookup({ text, answer: result.answer });
+      if (!controller.signal.aborted) setLookup({ text, translated, answer: result.answer });
     } catch (err) {
-      if (!controller.signal.aborted) setLookup({ text, error: errorMessage(err) });
+      if (!controller.signal.aborted) setLookup({ text, translated, error: errorMessage(err) });
     }
   };
 
@@ -541,12 +553,13 @@ export default function App() {
           <Glossary
             key={'glossary-' + docId} ref={glossary} docId={docId} visible={section === 'glossary'}
             language={targetLang} languageLabel={languages[targetLang]?.name?.split(' (')[0] || targetLang}
-            model={selectedModel} onSuggesting={setSuggesting}
+            model={selectedModel} onSuggesting={setSuggesting} onPlace={showPlace}
           />
 
           {lookup && (
             <QuickLook lookup={lookup} onClose={closeLookup}
-              onRetry={() => handleTextSelect(lookup.text)}
+              onRetry={() => handleTextSelect(lookup.text, lookup.translated)}
+              onGlossary={() => addToGlossary(lookup)}
               onContinue={() => {
                 setSelectedText(lookup.text);
                 closeLookup();
@@ -588,7 +601,7 @@ export default function App() {
       <ConfirmDialog
         open={Boolean(confirmDelete)}
         title={`«${confirmDelete?.filename ?? ''}» حذف شود؟`}
-        body="همهٔ کپی‌های ثبت‌شدهٔ این کتاب در برنامه، متن، ترجمه‌ها و ویرایش‌های همهٔ زبان‌ها، پیش‌نویس‌ها و پیشرفت مطالعه حذف می‌شوند. فایل اصلی شما حفظ می‌شود. این کار برگشت‌پذیر نیست."
+        body="همهٔ کپی‌های ثبت‌شدهٔ این کتاب در برنامه، متن، ترجمه‌ها، ویرایش‌ها و واژه‌نامهٔ همهٔ زبان‌ها، پیش‌نویس‌ها و پیشرفت مطالعه حذف می‌شوند. فایل اصلی شما حفظ می‌شود. این کار برگشت‌پذیر نیست."
         busy={uploading}
         error={deleteError}
         confirmLabel={deleteError ? 'تلاش دوباره' : 'حذف کن'}

@@ -346,6 +346,12 @@ export async function getTerms(docId, language, signal) {
   return data.terms;
 }
 
+// { term id: { count, places } } of the translated paragraphs without the approved translation.
+export async function getMismatches(docId, language, signal) {
+  const { data } = await API.get(`/document/${docId}/terms/mismatches`, { params: { target_lang: language }, signal });
+  return data.mismatches;
+}
+
 export async function addTerm(docId, language, source, target) {
   const { data } = await API.post(`/document/${docId}/terms`, { source, target, target_lang: language });
   return data;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { addTerm, changeTerm, errorMessage, getTerms, streamTerms } from '../services/api';
+import { addTerm, changeTerm, errorMessage, getMismatches, getTerms, streamTerms } from '../services/api';
 
 const EMPTY_FORM = { source: '', target: '' };
 
@@ -9,6 +9,34 @@ const plain = text => text.trim().replace(/\s+/g, ' ').replace(/[’‘ʼ]/g, "'
 export function sameTerm(a, b) {
   const [x, y] = [plain(a), plain(b)];
   return x === y || (x.includes(' ') && x.toLowerCase() === y.toLowerCase());
+}
+
+// The translated paragraphs that lack an approved translation. They are only read while the
+// approved terms are on the screen: at every visit, and after every change of a term.
+export function useMismatches({ docId, language, terms, shown }) {
+  const [answer, setAnswer] = useState(null); // { versions, mismatches }
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const versions = (terms ?? []).filter(term => term.state === 'approved').map(term => term.id + ':' + term.revision).join();
+  useEffect(() => {
+    if (!shown || !versions) return undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    getMismatches(docId, language, signal).then(mismatches => {
+      if (signal.aborted) return;
+      setAnswer({ versions: new Set(versions.split(',')), mismatches });
+      setError('');
+    }).catch(err => {
+      if (!signal.aborted) setError(errorMessage(err));
+    });
+    return () => controller.abort();
+  }, [docId, language, shown, versions, attempt]);
+  return {
+    // An answer says nothing about a term that has changed since.
+    of: term => (answer?.versions.has(term.id + ':' + term.revision) ? answer.mismatches[term.id] : undefined),
+    error: versions ? error : '',
+    retry: () => setAttempt(n => n + 1),
+  };
 }
 
 // The glossary of one open book. Typed text and the lists of every language live here, so

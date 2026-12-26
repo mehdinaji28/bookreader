@@ -1,6 +1,7 @@
 import { useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { FiCheck, FiPlus, FiSquare } from 'react-icons/fi';
-import useGlossary, { sameTerm } from '../lib/useGlossary';
+import { flushSync } from 'react-dom';
+import { FiAlertCircle, FiCheck, FiPlus, FiSquare } from 'react-icons/fi';
+import useGlossary, { sameTerm, useMismatches } from '../lib/useGlossary';
 import { fa } from '../lib/ui';
 import './Glossary.css';
 
@@ -36,20 +37,33 @@ function Failure({ outcome, kept }) {
   </span></div>;
 }
 
-export default function Glossary({ ref, docId, visible, language, languageLabel, model, onSuggesting }) {
+export default function Glossary({ ref, docId, visible, language, languageLabel, model, onSuggesting, onPlace }) {
   const glossary = useGlossary({ docId, language, model, visible });
   const { terms, drafts, form, problem, busy, work, progress, outcome, listed, missing, start } = glossary;
   const [tab, setTab] = useState('candidate');
   const [query, setQuery] = useState('');
   const [adding, setAdding] = useState(false);
+  const [openTerm, setOpenTerm] = useState(null); // the term whose paragraphs are listed
+  const mismatches = useMismatches({ docId, language, terms, shown: visible && tab === 'approved' });
   const tabs = useRef(null);
   const addButton = useRef(null);
   const sourceField = useRef(null);
+  const targetField = useRef(null);
   const targetDir = ['fa', 'ar'].includes(language) ? 'rtl' : 'ltr';
 
   useImperativeHandle(ref, () => ({
     hasUnsavedEdits: glossary.hasUnsavedEdits,
     saveEdits: glossary.saveEdits,
+    // Text the reader selected goes into one field of the form. The other field keeps its text,
+    // so a term and its translation can be picked one after the other.
+    compose(part) {
+      const next = { ...form, ...part };
+      flushSync(() => {
+        glossary.setForm(next);
+        setAdding(true);
+      });
+      (next.source.trim() ? targetField : sourceField).current.focus();
+    },
   }));
 
   const suggesting = work === 'suggest';
@@ -152,6 +166,25 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
     return <button type="button" className="no" disabled={locked} onClick={e => leaveRow(e, term, 'reject')}>کنار گذاشتن</button>;
   }
 
+  function places(term) {
+    const found = term.state === 'approved' && !(term.id in drafts) && mismatches.of(term);
+    if (!found) return null;
+    const open = openTerm === term.id;
+    return <>
+      <button type="button" className="stale" aria-expanded={open} onClick={() => setOpenTerm(open ? null : term.id)}>
+        <FiAlertCircle size={14} aria-hidden="true" />{fa(found.count)} بند ترجمه‌شده هنوز این معادل را ندارد</button>
+      {open && <ul className="places" aria-label="بندهای بدون این معادل">
+        {found.places.map(place => <li key={place.paragraph_id}>
+          <span className="meta">صفحهٔ {fa(place.page)}</span>
+          <p dir={targetDir}>{place.text}</p>
+          <button type="button" className="go" aria-label={'رفتن به بند در صفحهٔ ' + fa(place.page)}
+            onClick={() => onPlace(place)}>رفتن به بند</button></li>)}
+        {found.count > found.places.length && <li className="meta">
+          و {fa(found.count - found.places.length)} بند دیگر در ادامهٔ کتاب</li>}
+      </ul>}
+    </>;
+  }
+
   function row(term) {
     return <li key={term.id} className="term" aria-busy={busy.includes(term.id)}>
       <form className="line" onSubmit={e => submitRow(e, term)}>
@@ -168,6 +201,7 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
         </div>
         <div className="acts">{actions(term)}</div>
       </form>
+      {places(term)}
     </li>;
   }
 
@@ -236,7 +270,7 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
             aria-invalid={Boolean(twin)} aria-describedby="term-problem"
             onChange={e => glossary.setForm({ ...form, source: e.target.value })} /></label>
         <label>معادل {languageLabel}
-          <input className="field" dir={targetDir} autoComplete="off" maxLength={200} value={form.target}
+          <input ref={targetField} className="field" dir={targetDir} autoComplete="off" maxLength={200} value={form.target}
             onChange={e => glossary.setForm({ ...form, target: e.target.value })} /></label>
         <div>
           <button className="primary" disabled={!complete}>افزودن و تأیید</button>
@@ -251,6 +285,9 @@ export default function Glossary({ ref, docId, visible, language, languageLabel,
       {terms && glossary.loadError && <div className="glossary-alert" role="alert">
         فهرست تازه نشد. {glossary.loadError}
         <button type="button" className="go" onClick={glossary.reload}>تلاش دوباره</button></div>}
+      {tab === 'approved' && mismatches.error && <div className="glossary-alert" role="alert">
+        بندهای ناهماهنگ بررسی نشدند. {mismatches.error}
+        <button type="button" className="go" onClick={mismatches.retry}>تلاش دوباره</button></div>}
       {sheet}
     </div>
 

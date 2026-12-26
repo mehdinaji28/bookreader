@@ -64,6 +64,19 @@
 .glossary .go { height: 40px; padding: 0 10px; border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--accent); white-space: nowrap }
 .glossary .go:hover { background: var(--accent-soft) }
 
+/* Translated paragraphs without the approved translation */
+.glossary .stale {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 32px; margin-top: 2px; margin-inline-start: -8px;
+  padding: 0 8px; border-radius: 8px; font-size: 12.5px; color: var(--honey-ink);
+}
+.glossary .stale:hover { background: var(--honey-soft) }
+.glossary .places { margin: 10px 0 4px; padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--bar) }
+.glossary .places li { display: flex; align-items: center; gap: 12px; padding: 4px 10px }
+.glossary .places p {
+  flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: 13.5px; line-height: 1.9; color: var(--ink-body);
+}
+
 /* Adding a term, and problems */
 .glossary .add {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 8px 12px;
