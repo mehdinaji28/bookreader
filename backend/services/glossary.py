@@ -1,5 +1,5 @@
 """Terms of a book: names and phrases that keep one approved translation."""
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 import re
@@ -10,14 +10,18 @@ from fastapi.concurrency import run_in_threadpool
 import httpx
 
 from . import ollama_service as ollama
-from .paragraphs import text_cells
+from .paragraphs import SUPERSCRIPTS, text_cells
 
 MAX_SOURCE = 120
 MAX_TARGET = 200
 
 _APOSTROPHE = "['’‘ʼ]"
+# A footnote mark is written onto its word (Harrow¹), but it is not a letter of it.
+_LETTER = rf"[^\W{SUPERSCRIPTS}]"
 # Letters of a word, with the half-space that joins the parts of a Persian word.
-_INSIDE = r"[\w\u200c]"
+_INSIDE = rf"(?:{_LETTER}|\u200c)"
+# Harrow'll holds the word Harrow, but Don't does not hold Don.
+_CONTRACTION = rf"{_APOSTROPHE}(?!(?i:s|ll|d|re|ve|m)(?!{_INSIDE})){_LETTER}"
 
 
 @dataclass(frozen=True)
@@ -72,7 +76,7 @@ def clean_target(target):
     return target
 
 
-@lru_cache(maxsize=2048)
+@lru_cache(maxsize=8192)
 def term_pattern(source):
     """Find a term as a whole word, also in the plural and the possessive.
 
@@ -83,11 +87,11 @@ def term_pattern(source):
     last = words[-1]
     if re.search(r"[^aeiou\W]y$", source, re.IGNORECASE):
         last = f"(?:{last}|{last[:-1]}ies)"
-    body = r"\s+".join([*words[:-1], last])
+    body = rf"[{SUPERSCRIPTS}]*\s+".join([*words[:-1], last])
     # Only these endings take "es". Anywhere else it makes another word: plan, planes.
     plural = "e?s" if re.search(r"(?:[sxzo]|[cs]h)$", source, re.IGNORECASE) else "s"
     name = len(words) == 1 and source != source.lower()
-    return re.compile(rf"(?<!{_INSIDE}){body}(?:{plural})?(?:{_APOSTROPHE}s?)?(?!{_INSIDE})",
+    return re.compile(rf"(?<!{_INSIDE}){body}(?:{plural})?(?:{_APOSTROPHE}s?)?(?!{_INSIDE}|{_CONTRACTION})",
                       0 if name else re.IGNORECASE)
 
 
@@ -143,7 +147,8 @@ def select_cell_terms(cells, terms):
 
 # ─── Translated paragraphs without the approved translation ──
 
-_LETTERS = str.maketrans("يىكە٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "ییکه01234567890123456789", "ـ")
+# The Turkish ı is the small form of I, which is i everywhere else.
+_LETTERS = str.maketrans("يىكەı٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "ییکهi01234567890123456789", "ـ")
 _GAP = "[\\s\u200c]"
 
 
@@ -157,12 +162,20 @@ def _bare(text):
 def _translation_pattern(target, language):
     """The start must be the start of a word. The end is free, for the endings of the language."""
     letters = [ch for ch in _bare(target) if not re.match(_GAP, ch)]
-    start = r"(?<!\w)"
+    ends = {}  # last letter → the forms it takes
+    start = rf"(?<!{_LETTER})"
+    words = re.findall(r"\w+", _bare(target))
+    if language == "ru" and words:  # Every word changes its own end: Москва, в Москве.
+        return re.compile(start + r"\W+".join(
+            word if word.isascii() else re.escape(word[:max(3, len(word) - 2)]) + r"\w*" for word in words))
+    if language == "tr":  # A hard last letter softens before a vowel: kitap, kitabı.
+        ends = {"p": "[pb]", "t": "[td]", "k": "[kg]"}
     if language == "ar":  # The article and some short words are written onto the next one.
         start += "(?:[وفبکل]{0,2}(?:ال|ل)?)?"
     elif language == "zh":  # No spaces between words. Only a Latin word has a visible start.
         start = "(?<![a-z0-9])" if letters and letters[0].isascii() else ""
-    return re.compile(start + f"{_GAP}*".join(map(re.escape, letters)))
+    forms = [*map(re.escape, letters[:-1]), *(ends.get(ch, re.escape(ch)) for ch in letters[-1:])]
+    return re.compile(start + f"{_GAP}*".join(forms))
 
 
 def has_translation(text, target, language):
@@ -218,7 +231,7 @@ _JOINING = frozenset("of de van von der den la le du al bin ibn".split())
 _ENGLISH = frozenset("the of and to that is with for it he she they not this are were had have".split())
 _NOT_ADVERB = frozenset("family reply supply assembly anomaly butterfly fly ally bully jelly belly".split())
 
-_WORD = re.compile(r"[^\W\d_](?:[\w]|[-‐‑](?=\w))*")
+_WORD = re.compile(rf"(?![\d_]){_LETTER}(?:{_LETTER}|[-‐‑](?={_LETTER}))*")
 _ROMAN = re.compile(r"X{0,3}(?:IX|IV|V?I{0,3})")
 # A sentence ends at . ! ? … unless the dot belongs to a title, an abbreviation or an initial.
 _SENTENCE_END = re.compile(
@@ -418,11 +431,23 @@ def _check_english(passages):
         raise NotEnglish()
 
 
+def _words(text):
+    return re.findall(_LETTER + "+", text.casefold())
+
+
 def _count(passages, sources):
     ordered = longest_first(sources)
+    # A book can hold thousands of names. Only a term whose first word is there can be in a passage.
+    starting = defaultdict(set)
+    for source in ordered:
+        starting[(_words(source) or [""])[0]].add(source)
     counts, places = Counter(), {}
     for passage in passages:
-        for source, starts in find_terms(passage.text, ordered).items():
+        # The first word may also be the only one, in the plural.
+        likely = {source for word in set(_words(passage.text))
+                  for form in {word, word.removesuffix("s"), word.removesuffix("es"), word.removesuffix("ies") + "y"}
+                  for source in starting.get(form, ())}
+        for source, starts in find_terms(passage.text, likely).items():
             counts[source] += len(starts)
             places.setdefault(source, (passage, starts[0]))
     return [Found(s, counts[s], places[s][0].page, _example(places[s][0].text, places[s][1]))

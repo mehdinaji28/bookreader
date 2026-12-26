@@ -263,7 +263,29 @@ def test_select_plural_forms():
 ])
 def test_select_another_word_with_es_is_not_a_plural(source, text):
     assert selected(text, source) == []
+
+
+def test_select_the_shape_of_an_apostrophe_makes_no_difference():
     assert selected("Reader's Guide", "Reader’s Guide") == ["Reader’s Guide"]
+
+
+@pytest.mark.parametrize("source, text, found", [
+    ("Don", "Don't worry.", False), ("Don", "Don’t worry.", False), ("can", "I CAN'T.", False), ("O", "O'Neil left.", False),
+    ("Harrow", "Harrow's gate", True), ("Harrow", "Harrow’ll come.", True), ("Harrow", "Harrow'd gone.", True),
+    ("Harrow", "the 'Harrow' gate", True), ("Don", "Don't ask Don.", True), ("O'Neil", "O’Neil left.", True),
+    ("drift score", "DRIFT SCORE'S VALUE", True),
+])
+def test_select_inside_a_contraction(source, text, found):
+    assert bool(selected(text, source)) is found
+
+
+@pytest.mark.parametrize("source, text", [
+    ("Harrow", "We met Harrow¹ there."), ("Harrow", "Harrow¹² closed."), ("drift score", "the drift scoreᵃ is"),
+    ("drift score", "a drift¹ score"), ("drift score", "two drift scores²."), ("Harrow", "Harrow’s¹ gate"),
+    ("Harrow", "gate¹Harrow"),
+])
+def test_select_a_footnote_mark_is_not_part_of_the_word(source, text):
+    assert selected(text, source) == [source]
 
 
 @pytest.mark.parametrize("text, source", [
@@ -365,6 +387,25 @@ def test_scan_skips_headings_numbers_and_calendar():
 def test_scan_acronyms_and_possessives():
     found = found_in("The GTX is fast. GTXs are hot. We like Halden's walls and Halden’s towers.")
     assert {k: v.count for k, v in found.items()} == {"GTX": 2, "Halden": 2}
+
+
+def test_scan_footnote_marks_and_contractions():
+    text = ("We saw Harrow¹ and later Harrowᵃ again. Then Harrow slept. He said Don't and she said Don't. "
+            "They said Don’t too.")
+    assert {source: f.count for source, f in found_in(text).items()} == {"Harrow": 3}
+
+
+def test_scan_many_names_is_fast():
+    """A bibliography can hold thousands of names. Each one is looked for only where its first word is."""
+    from services.glossary import Passage, find_candidates
+    rng = random.Random(3)
+    names = sorted({"".join(rng.choice("abdegiklmnoprstuv") for _ in range(7)).capitalize() for _ in range(4000)})
+    passages = [Passage(i // 10 + 1, f"They said that {rng.choice(names)} met {names[i % len(names)]} near the old gate.")
+                for i in range(6000)]
+    started = time.perf_counter()
+    found = find_candidates(passages)
+    assert time.perf_counter() - started < 15  # it took 46 seconds when every name was looked for everywhere
+    assert len(found) > 3500 and sum(f.count for f in found) > 11000
 
 
 def test_scan_other_languages_are_refused():
@@ -1054,6 +1095,20 @@ def test_mismatch_finds_a_chinese_translation_inside_a_sentence(target, translat
     assert has_translation(translated, target, "zh") is found
 
 
+@pytest.mark.parametrize("language, target, translated, found", [
+    ("ru", "Москва", "Он живёт в Москве.", True), ("ru", "Москва", "Мы видели Москву.", True),
+    ("ru", "оценка дрейфа", "Две оценки дрейфа.", True), ("ru", "Новая волна", "о Новой волне", True),
+    ("ru", "Санкт-Петербург", "в Санкт-Петербурге", True), ("ru", "дом", "в доме", True), ("ru", "GPT", "модель GPT", True),
+    ("ru", "Москва", "Он живёт в Киеве.", False), ("ru", "оценка дрейфа", "оценка риска", False),
+    ("ru", "дом", "рядом", False), ("ru", "GPT", "модель GP", False),
+    ("tr", "Işık", "ışık burada", True), ("tr", "ışık", "Işık burada", True), ("tr", "İzmir", "izmir'de", True),
+    ("tr", "kitap", "Kitabı okudu.", True), ("tr", "renk", "rengi", True), ("tr", "kitap", "defter", False),
+    ("tr", "ışık", "gölge", False)])
+def test_mismatch_accepts_the_grammar_of_the_language(language, target, translated, found):
+    from services.glossary import has_translation
+    assert has_translation(translated, target, language) is found
+
+
 def test_mismatch_lists_translated_paragraphs_of_approved_terms(client, tmp_path):
     lines = ["The lamp was lit.", "A second lamp was not.", "Nobody saw the lamps.", "The harbour slept."]
     key, doc = upload(client, make_pdf(tmp_path, [[(40, 100, a), (40, 400, b)] for a, b in zip(lines[::2], lines[1::2])]))
@@ -1113,6 +1168,16 @@ def test_mismatch_in_a_table_is_checked_cell_by_cell(client, tmp_path):
     assert mismatches(client, url) == {}
     translate(doc, p, "روغن چراغ", cells=grid("نفت"))
     assert mismatches(client, url)[lamp["id"]]["count"] == 1
+    # The table never gets a translation that changes its numbers, so it is not asked for one.
+    assert change(client, url, lamp, "save", target="روغن ۲").is_success
+    assert mismatches(client, url) == {}
+
+
+def test_mismatch_in_a_paragraph_also_covers_translations_with_numbers(client, tmp_path):
+    key, doc = upload(client, make_pdf(tmp_path, [[(40, 100, "The lamp oil was gone.")]]))
+    term = add(client, f"/api/document/{key}", "lamp oil", "روغن ۲").json()
+    translate(doc, doc["paragraph_index"].page(1)[0], "نفت تمام شد.")
+    assert mismatches(client, f"/api/document/{key}")[term["id"]]["count"] == 1
 
 
 def test_mismatch_of_a_deleted_book_and_an_unknown_language(client, tmp_path):

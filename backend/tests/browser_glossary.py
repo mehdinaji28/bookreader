@@ -37,6 +37,7 @@ WARNS = """(() => {const e = new Event('beforeunload', {cancelable: true});
 read = []  # pages the search has read
 suggested = []  # [model, terms] of every batch that reached the model
 examples = []  # the sentence of each term asked alone
+held = []  # answers that are ready but not sent yet
 unusable = []  # not empty: the model writes nothing usable
 
 
@@ -85,6 +86,31 @@ async def held_suggest(*args, original=main.suggest_terms):
             yield event
 
 
+class HeldAnswer:
+    """Holds the finished answer of a request, so it arrives old: "list" for reading the terms,
+    "added" for adding one. Not `@app.middleware("http")`, see FailTwice."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        name = {"GET": "list", "POST": "added"}.get(scope.get("method"))
+        if name not in slow or not scope["path"].endswith("/terms"):
+            return await self.app(scope, receive, send)
+        answer = []
+
+        async def keep(message):
+            answer.append(message)
+
+        await self.app(scope, receive, keep)
+        held.append(name)
+        while name in slow:
+            await asyncio.sleep(.05)
+        for message in answer:
+            await send(message)
+
+
+main.app.add_middleware(HeldAnswer)
 browser_memory.delete_errors.clear()  # that test's own failures
 service.passages_of = noted_passages
 main.scan_book = held_scan
@@ -135,6 +161,11 @@ class Glossary(Browser):
     def lists(self, *names):
         self.check(f"JSON.stringify(Array.from(document.querySelectorAll('.term .source')).map(e => e.innerText))"
                    f" === {json.dumps(json.dumps(names, separators=(',', ':'), ensure_ascii=False), ensure_ascii=False)}")
+
+    def holds(self, *names):
+        """Every name once, in any order."""
+        self.check(f"JSON.stringify(Array.from(document.querySelectorAll('.term .source')).map(e => e.innerText).sort())"
+                   f" === {json.dumps(json.dumps(sorted(names), separators=(',', ':')))}")
 
     def tab(self, name, count=None):
         self.js(f"Array.from(document.querySelectorAll('.tabs button')).find(b => b.innerText.startsWith('{name}')).click()")
@@ -317,6 +348,53 @@ def manual(ws, url, path):
     b.glossary()
     b.tab("تأییدشده", 3)
     print("adding, duplicates and failure OK", flush=True)
+
+    # The next term is typed while the first one is still on its way.
+    replies["/terms"] = "gate"
+    b.form("first word", "اولی")
+    b.key("Enter")
+    b.fill("document.querySelectorAll('.add input')[0]", "second word")
+    b.fill("document.querySelectorAll('.add input')[1]", "دومی")
+    replies.clear()
+    b.holds("first word", "lamp", "margin note", "source voice")
+    time.sleep(.4)
+    b.check("document.querySelectorAll('.add input')[0]?.value === 'second word'")
+    b.check("document.querySelectorAll('.add input')[1].value === 'دومی'")
+    assert not b.js("document.querySelector('.add [role=alert]')?.innerText")
+    b.press("افزودن و تأیید")
+    b.check("!document.querySelector('.add')")
+    b.holds("second word", "first word", "lamp", "margin note", "source voice")
+    # The list was read before the term was added, and arrives after it.
+    held.clear()
+    slow[:] = ["list"]
+    b.section("خواندن")
+    b.glossary()
+    wait(lambda: held == ["list"])
+    b.form("third word", "سومی")
+    b.key("Enter")
+    b.check("!document.querySelector('.add')")
+    b.tab_count("تأییدشده", 6)
+    slow.clear()
+    time.sleep(.5)
+    b.holds("third word", "second word", "first word", "lamp", "margin note", "source voice")
+    # The other way round: the list already holds the term when the answer of adding it arrives.
+    held.clear()
+    slow[:] = ["added"]
+    b.form("fourth word", "چهارمی")
+    b.key("Enter")
+    wait(lambda: held == ["added"])
+    b.section("خواندن")
+    b.glossary()
+    b.tab_count("تأییدشده", 7)
+    slow.clear()
+    b.check("!document.querySelector('.add')")
+    b.holds("fourth word", "third word", "second word", "first word", "lamp", "margin note", "source voice")
+    with main.app.state.db.session(write=True) as session:
+        session.query(Term).filter(Term.source.endswith(" word")).delete()
+    b.section("خواندن")
+    b.glossary()
+    b.holds("lamp", "margin note", "source voice")
+    print("typing on and late answers OK", flush=True)
 
     names = ["Mirela Ashdown", "Tobias Wren", "working draft", "Harrow Institute", "quiet hours"]
     b.add_rows(names)

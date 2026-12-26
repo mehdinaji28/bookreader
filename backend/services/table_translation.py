@@ -106,7 +106,7 @@ def _repair_inputs(source):
     return fragments, templates
 
 
-def _same_numbers(term):
+def same_numbers(term):
     # A cell is refused when its numbers change, so such a translation could never be saved.
     source, target = (Counter(map(_normalize, QUANTITY.findall(text))) for text in (term.source, term.target))
     return source == target
@@ -114,7 +114,7 @@ def _same_numbers(term):
 
 async def translate_table(grid, language, model, background, terms=()):
     model = await ollama._resolve_model(model)
-    terms = list(filter(_same_numbers, terms))
+    terms = list(filter(same_numbers, terms))
 
     async def batch(items, *, repair=True):
         source = dict(items)

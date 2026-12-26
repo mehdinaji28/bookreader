@@ -4,6 +4,7 @@ from dataclasses import dataclass, fields
 from sqlalchemy import select
 
 from services.glossary import Term, TermConflict, clean_source, clean_target, missing_terms, term_key
+from services.table_translation import same_numbers
 from .documents import DocumentStore
 from .models import Piece, StoredParagraph, Structure, Term as Row, Translation
 
@@ -64,9 +65,14 @@ class Glossary:
         ids = {term.source: term.id for term in approved}
         pairs = [[pair for old, new in zip(table["cells"], cells) for pair in zip(old, new)] if table and cells
                  else [(source, text)] for _, source, table, text, cells, _ in rows]
+        tables = [bool(table and cells) for _, _, table, _, cells, _ in rows]
+        in_text = missing_terms((p for p, table in zip(pairs, tables) if not table), approved, language)
+        # A table is translated without the terms that would change its numbers.
+        in_tables = missing_terms((p for p, table in zip(pairs, tables) if table),
+                                  list(filter(same_numbers, approved)), language)
         found = {}
-        for (pid, _, _, text, _, page), names in zip(rows, missing_terms(pairs, approved, language)):
-            for name in names:
+        for (pid, _, _, text, _, page), table in zip(rows, tables):
+            for name in next(in_tables if table else in_text):
                 entry = found.setdefault(ids[name], {"count": 0, "places": []})
                 entry["count"] += 1
                 if len(entry["places"]) < PLACES:

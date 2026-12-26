@@ -86,7 +86,10 @@ export default function useGlossary({ docId, language, model, visible }) {
   const bases = useRef(new Map()); // term id → the version its draft was started from
   const [forms, showForms] = useState({}); // language → the text of the "add a term" form
   const latestForms = useRef(forms);
+  const latestLanguage = useRef(language);
+  useEffect(() => { latestLanguage.current = language; }, [language]);
   const known = useRef(new Map()); // term id → the newest version seen, in any language
+  const additions = useRef(0); // how many times a row was put in a list, to know a list read before it
   const queue = useRef(Promise.resolve());
   const inFlight = useRef(new Set());
   const [busy, setBusy] = useState([]); // ids whose change is on its way
@@ -162,20 +165,38 @@ export default function useGlossary({ docId, language, model, visible }) {
       ([lang, list]) => [lang, list.map(term => fresh.get(term.id) ?? term)])));
   }, [remember, setLists]);
 
+  // A list that was read before a term was added does not have it, so it is read again.
+  // Returns nothing when the request was dropped.
+  const readList = useCallback(async (lang, signal) => {
+    for (;;) {
+      const before = additions.current;
+      const terms = await getTerms(docId, lang, signal);
+      if (signal.aborted) return undefined;
+      if (before === additions.current) {
+        replaceList(lang, terms);
+        return terms;
+      }
+    }
+  }, [docId, replaceList]);
+  // The added term goes first. A list that arrived earlier may hold it already.
+  const putFirst = (lang, term) => {
+    additions.current += 1;
+    const newest = remember(term);
+    setLists(old => ({ ...old, [lang]: [newest, ...(old[lang] ?? []).filter(t => t.id !== term.id)] }));
+  };
+
   // Read again at every visit: another window may have changed the list.
   useEffect(() => {
     if (!visible) return undefined;
     const controller = new AbortController();
     const { signal } = controller;
-    getTerms(docId, language, signal).then(terms => {
-      if (signal.aborted) return;
-      setLoadError('');
-      replaceList(language, terms);
+    readList(language, signal).then(terms => {
+      if (terms) setLoadError('');
     }).catch(err => {
       if (!signal.aborted) setLoadError(errorMessage(err));
     });
     return () => controller.abort();
-  }, [docId, language, visible, attempt, replaceList]);
+  }, [language, visible, attempt, readList]);
 
   // ─── Changes ─────────────────────────────────────────────
 
@@ -216,6 +237,7 @@ export default function useGlossary({ docId, language, model, visible }) {
   async function addAgain(term, action, target, lang) {
     const state = { approve: 'approved', reject: 'rejected' }[action] ?? term.state;
     const replace = now => {
+      additions.current += 1;
       remember(now);
       moveDraft(term.id, now);
       setLists(old => {
@@ -255,14 +277,15 @@ export default function useGlossary({ docId, language, model, visible }) {
     setDraft(term.id, value === now.target ? undefined : value, now);
   }
 
-  // True when the term was added. A term that exists already is shown by the form itself.
+  // True when the term was added and the form has nothing newer in it: the user may have typed
+  // the next term meanwhile. A term that exists already is shown by the form itself.
   async function add() {
     const submitted = latestForms.current[language];
     setProblem(null);
     setBusy(old => [...old, 'form']);
     try {
       await enqueue(() => sendForm(language, submitted));
-      return true;
+      return !typed().some(([lang]) => lang === latestLanguage.current);
     } catch (err) {
       setProblem({ id: 'form', message: errorMessage(err) });
       return false;
@@ -273,16 +296,11 @@ export default function useGlossary({ docId, language, model, visible }) {
 
   async function sendForm(lang, submitted) {
     try {
-      const term = await addTerm(docId, lang, submitted.source, submitted.target);
-      known.current.set(term.id, term);
-      setLists(old => ({ ...old, [lang]: [term, ...(old[lang] ?? [])] }));
+      putFirst(lang, await addTerm(docId, lang, submitted.source, submitted.target));
       if (latestForms.current[lang] === submitted) setForm(EMPTY_FORM, lang);
     } catch (err) {
       const twin = err.response?.data?.term; // added in another window
-      if (twin) {
-        remember(twin);
-        setLists(old => ({ ...old, [lang]: [twin, ...(old[lang] ?? []).filter(t => t.id !== twin.id)] }));
-      }
+      if (twin) putFirst(lang, twin);
       throw err;
     }
   }
@@ -331,9 +349,8 @@ export default function useGlossary({ docId, language, model, visible }) {
         const last = await streamTerms(docId, work, { target_lang: language, model: using }, signal, receive);
         if (last.type === 'error') throw new Error(last.message);
         if (work === 'scan') {
-          const terms = await getTerms(docId, language, signal);
-          if (signal.aborted) return;
-          replaceList(language, terms);
+          const terms = await readList(language, signal);
+          if (!terms) return;
           setListed(last);
           if (!terms.length) result = { work, result: 'none' };
         }
@@ -351,7 +368,7 @@ export default function useGlossary({ docId, language, model, visible }) {
       // A batch may be saved without the news of it, so the list is read again at every end.
       if (work === 'suggest') setAttempt(n => n + 1);
     };
-  }, [work, using, docId, language, put, replaceList]);
+  }, [work, using, docId, language, put, readList]);
 
   function start(kind) {
     setOutcome(null);
