@@ -212,13 +212,19 @@ def test_prompt_speaks_of_acronyms_only_where_there_is_one():
 @pytest.mark.parametrize("text", [
     "GDP fell.", "Two GPUs were idle.", "The GDP's fall", "GPT-4 answered", "COVID-19", "H2O", "an MP3 file",
     "the U.S. army", "mRNA", "R&D", "TCP/IP", "(ETF)", "a REST API", "GDP\nyield", '{"r0c0": "GDP", "r1c0": "rate"}',
-    "Die DNS ist lang.", "СССР подписал", "UV", "The US GDP fell."])
+    "Die DNS ist lang.", "СССР подписал", "UV", "The US GDP fell.",
+    # With a footnote mark: a letter, a number, after a plural.
+    "GDPᵃ fell", "GDPᵇ", "GDP¹ fell", "GPUsᵃ", "the U.S.ᵇ army",
+    # Next to each other, or beside a word of one letter.
+    "WHO CDC FDA", "The WHO CDC FDA report came late.", "USSR USA NATO", "A US AI company", "Plan B US AI",
+    "Growth of\nAI"])
 def test_prompt_finds_an_acronym(text):
     assert has_acronym(text)
 
 
 @pytest.mark.parametrize("text", [
     "", "The yield fell.", "I saw A and B.", "Chapter XIV", "Louis XVI", "CHAPTER ONE", "THE END OF THE WAR",
+    "THE LAST WINTER", "WORLD WAR II", "THE END OF A WAR", "DAS ENDE DER WELT", "THE LAST WINTERᵃ", "xᵃ", "wordᵃᵇ",
     "Dr. Ines Calloway", "McDonald", "a 3D model", "تولید ناخالص", "国内生产总值", '{"r0c0": "Rate", "r1c0": "12"}'])
 def test_prompt_takes_no_ordinary_text_for_an_acronym(text):
     assert not has_acronym(text)
@@ -256,6 +262,14 @@ def test_prompt_of_every_kind_looks_for_acronyms_in_its_own_text(mock_ollama, se
 def test_prompt_with_an_unknown_subject_is_an_error():
     with pytest.raises(ValueError, match="دوباره انتخاب"):
         build_paragraph_prompt("Hello.", "fa", subject="astrology")
+
+
+@pytest.mark.parametrize("cell, expected", [("Growth of\nAI", True), ("UV", True), ("GDPᵃ", True), ("Growth of\ntools", False)])
+def test_prompt_of_a_table_looks_at_the_cells_and_not_at_their_json(client, table, model, cell, expected):
+    from services.table_translation import translate_table
+    model[1][:] = [answer]
+    asyncio.run(translate_table([["Area", "Share"], [cell, "12%"]], "fa", MODEL, False, (), "economics"))
+    assert (RULE in model[0][-1]["prompt"]) is expected
 
 
 # ─── Task 3: every kind of translation ───────────────────────
@@ -494,7 +508,68 @@ def test_page_resume_that_fails_later_keeps_only_the_new_text(client, half, mode
     assert rows(client, url)[0]["text"] == "تازه پایان."
 
 
-@pytest.mark.parametrize("token, kept", [("", HALF), ("تازه ", "تازه ")])
+@pytest.fixture
+def record(client, half):
+    """What the database holds for the first paragraph: the draft and how it was made."""
+    _, doc = half
+    key = TranslationKey.for_paragraph(doc["paragraph_index"].page(1)[0], "fa")
+
+    def read():
+        entry = doc["paragraphs"].repo.read(key)
+        return entry.partial, entry.attempt
+
+    return read
+
+
+BLANKS = [" ", "\n", " \n\t", "\u200c", "\u200f\ufeff "]
+
+
+@pytest.mark.parametrize("blank", BLANKS)
+def test_page_resume_blank_text_does_not_replace_the_old_draft(client, half, model, record, blank):
+    url, _ = half
+    before = record()
+    assert before[0] == HALF and before[1]["subject"] == "history"
+    pick(client, url, "ai")
+    model[1][:] = [[{"response": blank}, {"done": True, "done_reason": "length"}], DONE]
+    event = resume_page(client, url)
+    assert event["type"] == "error" and event["entry"]["partial"] == HALF
+    assert record() == before
+    assert resume_page(client, url)["type"] == "done"
+    assert rows(client, url)[0]["text"] == "پایان."
+
+
+def test_page_resume_keeps_text_that_follows_a_blank(client, half, model, record):
+    url, _ = half
+    pick(client, url, "ai")
+    model[1][:] = [[{"response": "\n"}, {"response": "تازه "}, {"done": True, "done_reason": "length"}], DONE]
+    assert resume_page(client, url)["type"] == "error"
+    partial, attempt = record()
+    assert partial.strip() == "تازه" and attempt["subject"] == "ai"
+
+
+def test_page_resume_blank_text_is_not_saved_every_two_seconds_either(client, half, monkeypatch, record):
+    """The regular save during a slow answer, not the one at its end."""
+    from services import paragraph_translation
+    url, _ = half
+    before = record()
+    pick(client, url, "ai")
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(paragraph_translation, "monotonic", lambda: next(clock))
+    seen = []
+
+    async def slow(*args, usage, **kwargs):
+        for token in ("\n", " ", "تازه ", "متن"):
+            yield token
+            seen.append(record())
+        usage.finish({"done_reason": "length"})
+
+    monkeypatch.setattr(ollama_service, "stream_translate", slow)
+    assert resume_page(client, url)["type"] == "error"
+    assert seen[:2] == [before, before]
+    assert [partial.strip() for partial, _ in seen[2:]] == ["تازه", "تازه متن"]
+
+
+@pytest.mark.parametrize("token, kept", [("", HALF), ("تازه ", "تازه "), *((blank, HALF) for blank in BLANKS)])
 def test_page_resume_stopped_during_the_fresh_start(client, half, monkeypatch, token, kept):
     url, doc = half
     pick(client, url, "ai")

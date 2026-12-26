@@ -1,5 +1,8 @@
 """What a book can be about, and how the model is told."""
+from itertools import groupby
 import re
+
+from .paragraphs import SUPERSCRIPTS
 
 # key: (name on the screen, name in the prompt). The database holds the key.
 SUBJECTS = {
@@ -16,6 +19,10 @@ SUBJECTS = {
 # Words of a line that follow each other with one space. GDP's and GPT-4 count as GDP and GPT.
 _RUN = re.compile(r"[^\W_][\w.&/]*(?: [^\W_][\w.&/]*)*")
 _CHAPTER = re.compile(r"[IVX]+")
+_NOTES = re.compile(f"[{SUPERSCRIPTS}]")
+# Short words of a heading in capitals, which WHO CDC FDA does not have.
+_SMALL = set("THE OF AND TO IN FOR ON AT BY FROM WITH DER DIE DAS UND VON LE LA LES DES ET DU DE EL LOS LAS DEL Y VE "
+             "И В НА".split())
 
 
 def _capitals(word):
@@ -28,15 +35,21 @@ def _capitals(word):
     return letters if letters.isupper() else ""
 
 
+def _is_heading(words):
+    """Whether words in capitals that follow each other are a heading, and not acronyms side by side."""
+    longer = [word for word in words if len(word) > 1]
+    return any(len(word) > 6 for word in longer) or len(longer) > 2 and any(
+        len(word) > 4 or word in _SMALL for word in longer)
+
+
 def has_acronym(text):
     """Whether a word of two to six capitals stands in the text, but not as part of a heading in capitals."""
-    for run in _RUN.findall(text):
+    for run in _RUN.findall(_NOTES.sub("", text)):
         capitals = [_capitals(word) for word in run.split(" ")]
-        for i, letters in enumerate(capitals):
-            around = capitals[max(0, i - 2):i + 3]
-            heading = any(len(c) > 6 for c in capitals[max(0, i - 1):i + 2]) or any(
-                all(around[j:j + 3]) for j in range(len(around) - 2))
-            if 2 <= len(letters) <= 6 and not heading and not _CHAPTER.fullmatch(letters):
+        for together, words in groupby(capitals, key=bool):
+            words = list(words)
+            if together and not _is_heading(words) and any(
+                    2 <= len(word) <= 6 and not _CHAPTER.fullmatch(word) for word in words):
                 return True
     return False
 

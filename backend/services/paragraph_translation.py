@@ -38,6 +38,11 @@ def resume_prefix(draft):
     return ""
 
 
+def _visible(text):
+    """Whether a reader would see anything of it: not only spaces, line breaks and direction marks."""
+    return any(c.isprintable() and not c.isspace() for c in text)
+
+
 def join_partial(prefix, suffix):
     # Some models replay the entire checkpoint before continuing.
     if prefix and prefix[-1].isspace():
@@ -108,7 +113,7 @@ class ParagraphTranslation:
                 raise ValueError(f"{changed} تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
             if changed:
                 # A page has no "start over" for one paragraph, so the page does it. The old draft
-                # stays in the database until the first new text takes its place.
+                # stays in the database until the first visible text takes its place.
                 draft = ""
         elif active.partial:
             await run_in_threadpool(self.repo.checkpoint, key, "", None, active.revision)
@@ -139,14 +144,14 @@ class ParagraphTranslation:
                 current = join_partial(prefix, suffix)
                 if current == prefix:
                     continue
-                if current != last_saved and monotonic() - last_time >= 2:
+                if current != last_saved and monotonic() - last_time >= 2 and _visible(current):
                     await checkpoint()
                     last_time, last_saved = monotonic(), current
                 for listener in self.listeners.get(key, ()):
                     listener.send("token", text=token, partial=current)
             ollama.validate_generation(usage.done, usage.done_reason, current[len(prefix):])
         except (Exception, asyncio.CancelledError):
-            if current != prefix and current != last_saved:
+            if current != prefix and current != last_saved and _visible(current):
                 await checkpoint()
             raise
         return Version(restore_markers(p.text, current), model=usage.model, prompt_version=PROMPT_VERSION,
