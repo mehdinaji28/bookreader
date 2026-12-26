@@ -5,6 +5,8 @@ import ModelMenu from './ModelMenu';
 export default function AppHeader({
   docInfo,
   currentPage,
+  section,
+  onSection,
   onLibrary,
   onOpenNew,
   onDelete,
@@ -25,6 +27,8 @@ export default function AppHeader({
           <DocumentMenu
             docInfo={docInfo}
             currentPage={currentPage}
+            section={section}
+            onSection={onSection}
             onOpenNew={onOpenNew}
             onDelete={onDelete}
           />

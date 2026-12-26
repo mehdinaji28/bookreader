@@ -19,7 +19,7 @@ def select_context(target, neighbors, max_chars=350):
             right.text[:max_chars] if usable(right) else "")
 
 
-def build_paragraph_prompt(text, target_lang, context=("", ""), partial=""):
+def build_paragraph_prompt(text, target_lang, context=("", ""), partial="", glossary=None):
     from .ollama_service import get_target_name
 
     instruction = (
@@ -33,6 +33,11 @@ def build_paragraph_prompt(text, target_lang, context=("", ""), partial=""):
     for key, value in zip(("previous", "next"), context):
         if value:
             fields[key] = value
+    if glossary:
+        # As data beside the text: a term can hold any character, also a quote or a new line.
+        fields["glossary"] = glossary
+        instruction += (" The user chose the translations in glossary. Where a key of it occurs in target, "
+                        "write its value there, and add only the endings that the grammar needs.")
     if partial:
         fields["already_translated"] = partial
         instruction += " Return only the missing continuation, without repeating already_translated."

@@ -58,6 +58,7 @@ class SQLiteRepository:
             not isinstance(attempt, dict)
             or not isinstance(attempt.get("options", {}), dict)
             or not isinstance(attempt.get("prompt", ""), str)
+            or not isinstance(attempt.get("glossary", {}), dict)
             or (attempt.get("model") is not None and not isinstance(attempt["model"], str))
         ):
             raise StorageError()

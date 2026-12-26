@@ -110,12 +110,23 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     hasUnsavedEdits: () => Object.values(latestDraftsRef.current).some(unsaved),
     saveEdits,
     stop,
+    // Bring one paragraph of any page into view and give it the focus.
+    show: (id, number) => {
+      if (number === page && rows.some(r => r.paragraph_id === id)) jump(id);
+      else openAt(id, number);
+    },
     translate: () => { if (!disabled && !complete) translate(); },
   }));
 
   useEffect(() => {
     container.current?.scrollTo(0, 0);
   }, [page]);
+
+  function openAt(id, number) {
+    pendingJump.current = id;
+    setActive(id);
+    onPage(number);
+  }
 
   function jump(id) {
     const row = container.current?.querySelector('[data-pid="' + id + '"]');
@@ -242,7 +253,12 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     if (event.target.closest('button,textarea')) return;
     const selection = window.getSelection();
     const text = selection?.toString().trim();
-    if (text && selection.rangeCount) onSelect(text);
+    if (!text || !selection.rangeCount) return;
+    // Text without a translation shows its source, also in the place of the translation.
+    const row = rows.find(r => r.paragraph_id === event.target.closest('[data-pid]')?.dataset.pid);
+    const shown = row?.text || (row?.block_kind !== 'table' && row?.partial);
+    const translated = Boolean(shown && event.target.closest('.destination') && !event.target.closest('.reading-src'));
+    onSelect(text, translated, row?.source);
   }
 
   function resume(row) {
@@ -365,7 +381,7 @@ function Reader({ ref, drafts, setDrafts, latestDraftsRef, savingRef, positionRe
     const before = row.pages.findLast(n => n < page);
     const after = row.pages.find(n => n > page);
     const link = (number, text) => number && <button type="button" className="shared"
-      onClick={() => { pendingJump.current = id; setActive(id); onPage(number); }}>{text} صفحهٔ {fa(number)}</button>;
+      onClick={() => openAt(id, number)}>{text} صفحهٔ {fa(number)}</button>;
     const source = <div className="cell origin" key="source">
       {table ? originalTable :
         <div dir="auto" className={'reading-src whitespace-pre-wrap ' + row.block_kind}>{row.source}</div>}

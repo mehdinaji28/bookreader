@@ -287,7 +287,15 @@ export function stopParagraphJob(docId, jobId) {
   return API.post(`/document/${docId}/jobs/${jobId}/stop`);
 }
 
-export async function streamParagraphs(docId, body, signal, receive) {
+export function streamParagraphs(docId, body, signal, receive) {
+  return streamEvents(`/api/document/${docId}/translate/stream`, body, signal, receive, {
+    start: 'شروع ترجمه ممکن نشد.', cut: 'ارتباط پیش از پایان ترجمه قطع شد.',
+  });
+}
+
+// Reads one NDJSON stream to its last event and returns that event. `messages` says
+// what to show when the work does not start, or when the connection is lost on the way.
+async function streamEvents(url, body, signal, receive, messages) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal.aborted) abort();
@@ -299,19 +307,19 @@ export async function streamParagraphs(docId, body, signal, receive) {
   };
   reset();
   try {
-    const response = await fetch(`/api/document/${docId}/translate/stream`, {
+    const response = await fetch(url, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body), signal: controller.signal,
     });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
-      throw new Error(typeof problem.detail === 'string' ? problem.detail : 'شروع ترجمه ممکن نشد.');
+      throw new Error(typeof problem.detail === 'string' ? problem.detail : messages.start);
     }
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = '';
     while (true) {
       const { done, value } = await reader.read();
-      if (done) throw new Error('ارتباط پیش از پایان ترجمه قطع شد.');
+      if (done) throw new Error(messages.cut);
       reset();
       const lines = (buffer + value).split('\n');
       buffer = lines.pop();
@@ -329,4 +337,36 @@ export async function streamParagraphs(docId, body, signal, receive) {
     clearTimeout(timer);
     signal.removeEventListener('abort', abort);
   }
+}
+
+// ─── Glossary ────────────────────────────────────────────────
+
+export async function getTerms(docId, language, signal) {
+  const { data } = await API.get(`/document/${docId}/terms`, { params: { target_lang: language }, signal });
+  return data.terms;
+}
+
+// { term id: { count, places } } of the translated paragraphs without the approved translation.
+export async function getMismatches(docId, language, signal) {
+  const { data } = await API.get(`/document/${docId}/terms/mismatches`, { params: { target_lang: language }, signal });
+  return data.mismatches;
+}
+
+export async function addTerm(docId, language, source, target, state = 'approved') {
+  const { data } = await API.post(`/document/${docId}/terms`, { source, target, target_lang: language, state });
+  return data;
+}
+
+// `body` is { action, revision, target }. A 409 answer carries the term as it is now.
+export async function changeTerm(docId, id, body) {
+  const { data } = await API.post(`/document/${docId}/terms/${id}`, body);
+  return data;
+}
+
+// `kind` is 'scan' (read the whole book, no model), 'suggest' (ask the model for every empty
+// term) or 'translate' (ask it for one term, without saving).
+export function streamTerms(docId, kind, body, signal, receive) {
+  return streamEvents(`/api/document/${docId}/terms/${kind}`, body, signal, receive, {
+    start: 'این کار شروع نشد.', cut: 'ارتباط با برنامه پیش از پایان کار قطع شد.',
+  });
 }

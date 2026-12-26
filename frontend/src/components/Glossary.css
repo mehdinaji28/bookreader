@@ -1,0 +1,137 @@
+/* The glossary of a book. Values come from the approved design
+   (docs/ideas/glossary/plan.md); colours are the tokens of index.css plus these. */
+.glossary {
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  --wash: #eaf1ea;
+  flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 12px;
+  padding: 16px 20px 12px; overflow: auto;
+}
+.dark .glossary { --wash: #233530 }
+.glossary .wide { width: 100%; max-width: 1120px; margin-inline: auto }
+.glossary button:disabled { opacity: .5 }
+
+/* Title and filters */
+.glossary .title, .glossary .filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px }
+.glossary h1 { margin: 0; font-size: 22px; font-weight: 700; line-height: 1.5 }
+.glossary .title p { margin: 0; font-size: 13.5px; line-height: 1.8; color: var(--ink-2) }
+.title-actions { display: flex; align-items: center; gap: 8px }
+.glossary .quiet { height: 44px; padding: 0 10px; border-radius: 10px; font-size: 13px; color: var(--ink-2) }
+.glossary .quiet:hover:enabled, .glossary .outlined:hover:enabled, .glossary .no:hover:enabled { background: var(--sunken) }
+.glossary .outlined {
+  display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 14px;
+  border: 1px solid var(--field); border-radius: 12px; background: var(--surface); font-size: 13.5px; font-weight: 600;
+}
+.glossary .filters { gap: 8px 12px }
+.glossary .tabs { display: flex; padding: 3px; border-radius: 10px; background: var(--segment) }
+.glossary .tabs button { height: 36px; padding: 0 14px; border-radius: 8px; font-size: 13px; color: var(--ink-2); white-space: nowrap }
+.glossary .tabs [aria-pressed="true"] { background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px #1e23291f }
+.glossary .field {
+  width: 100%; min-width: 0; height: 44px; padding: 0 12px; border: 1px solid var(--field); border-radius: 10px;
+  background: var(--surface); color: var(--ink); font-size: 14.5px; font-weight: 400;
+}
+.glossary .field::placeholder { color: var(--muted); opacity: 1 }
+.glossary .search { max-width: 300px }
+
+/* The sheet with the list */
+.glossary .paper {
+  flex: 1; min-height: 260px; display: flex; flex-direction: column; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--surface);
+  box-shadow: 0 1px 2px #1e23290a, 0 10px 28px -16px #1e232933;
+}
+.dark .glossary .paper { box-shadow: 0 1px 2px #0000000a, 0 10px 28px -16px #00000066 }
+.glossary .terms { flex: 1; min-height: 0; overflow: auto; padding: 6px 0; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent }
+.glossary .terms:empty { display: none }
+.glossary .term { padding: 12px 22px; border-bottom: 1px solid var(--line-soft) }
+.glossary .term:last-child { border-bottom: 0 }
+.glossary .term:focus-within { background: var(--wash) }
+.glossary .line { display: grid; grid-template-columns: minmax(0, 1fr) 300px 176px; align-items: center; gap: 20px }
+.glossary .what, .glossary .answer { min-width: 0 }
+.glossary .name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px }
+.glossary .source { font-family: var(--font-latin); font-size: 17px; font-weight: 500; line-height: 1.5; overflow-wrap: anywhere }
+.glossary .meta { font-size: 12.5px; color: var(--muted); white-space: nowrap }
+.glossary .example {
+  display: block; margin-top: 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: right;
+  font-family: var(--font-latin); font-size: 13.5px; line-height: 1.6; color: var(--ink-2);
+}
+.glossary .note { display: block; min-height: 19px; margin-top: 3px; font-size: 12px; line-height: 1.6; color: var(--muted) }
+.glossary .note.bad { color: var(--danger) }
+.glossary .acts { display: flex; align-items: center; gap: 6px }
+.glossary .yes {
+  min-width: 92px; height: 44px; padding: 0 14px; border-radius: 10px;
+  background: var(--accent-soft); color: var(--accent); font-size: 13.5px; font-weight: 600;
+}
+.glossary .no { height: 44px; padding: 0 12px; border-radius: 10px; font-size: 13.5px; color: var(--ink-2); white-space: nowrap }
+.glossary .go { height: 40px; padding: 0 10px; border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--accent); white-space: nowrap }
+.glossary .go:hover { background: var(--accent-soft) }
+
+/* Translated paragraphs without the approved translation */
+.glossary .stale {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 32px; margin-top: 2px; margin-inline-start: -8px;
+  padding: 0 8px; border-radius: 8px; font-size: 12.5px; color: var(--honey-ink);
+}
+.glossary .stale:hover { background: var(--honey-soft) }
+.glossary .places { margin: 10px 0 4px; padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--bar) }
+.glossary .places li { display: flex; align-items: center; gap: 12px; padding: 4px 10px }
+.glossary .places p {
+  flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: 13.5px; line-height: 1.9; color: var(--ink-body);
+}
+
+/* Adding a term, and problems */
+.glossary .add {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 8px 12px;
+  padding: 16px 22px; border-bottom: 1px solid var(--line); background: var(--bar);
+}
+.glossary .add label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600 }
+.glossary .add > div { display: flex; align-items: center; gap: 8px }
+.glossary .add .primary { min-width: 0 }
+.glossary .add .asked { flex-direction: column; align-items: stretch; gap: 6px; min-width: 0 }
+.glossary .asked > div { display: flex; gap: 8px }
+.glossary .asked .outlined { flex-shrink: 0; justify-content: center; min-width: 132px }
+.glossary .add-note { grid-column: 1 / -1; min-height: 21px; font-size: 13px; line-height: 1.6; color: var(--ink-2) }
+.glossary .add-note.bad { color: var(--danger) }
+.glossary .add-note code { font-family: var(--font-mono); font-size: 12.5px }
+.glossary-alert {
+  padding: 10px 22px; border-bottom: 1px solid var(--danger-line); background: var(--danger-soft);
+  color: var(--danger); font-size: 13.5px; line-height: 1.9;
+}
+.glossary-alert code { font-family: var(--font-mono); font-size: 12.5px }
+.glossary .blank { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 32px; text-align: center }
+.glossary .blank b { font-size: 18px }
+.glossary .blank p { max-width: 52ch; margin: 0; font-size: 14px; line-height: 2; color: var(--ink-2) }
+
+/* The bar, in the same place as the bar of the reading page */
+.glossary-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 58px;
+  padding: 6px 8px; border: 1px solid var(--line); border-radius: 16px; background: var(--bar);
+}
+.glossary-bar > div { display: flex; flex: 1; align-items: center; gap: 14px; min-width: 0; min-height: 44px }
+.glossary .primary {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; flex-shrink: 0;
+  min-width: 132px; height: 44px; padding: 0 18px; border-radius: 12px;
+  background: var(--accent); color: var(--on-accent); font-size: 14px; font-weight: 600; white-space: nowrap;
+}
+.glossary .primary:hover:enabled { filter: brightness(1.08) }
+.glossary .count { display: flex; flex-direction: column; gap: 5px; width: 240px; min-width: 0; font-size: 12.5px; color: var(--ink-2) }
+.glossary .track { height: 5px; border-radius: 9px; background: var(--segment); overflow: hidden }
+.glossary .track span { display: block; height: 100%; border-radius: 9px; background: var(--accent) }
+.glossary .bar-text { padding-inline: 6px; font-size: 13px; color: var(--ink-2) }
+.glossary .bar-done { display: flex; align-items: center; gap: 8px; height: 44px; padding-inline-start: 10px; font-size: 13.5px; font-weight: 600; color: var(--accent) }
+.glossary .tip { flex-shrink: 0; padding-inline: 10px; font-size: 12.5px; color: var(--muted) }
+.glossary kbd { padding: 1px 7px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-2) }
+
+@media (max-width: 1000px) {
+  .glossary .line { grid-template-columns: minmax(0, 1fr) 230px 164px; gap: 14px }
+}
+@media (max-width: 760px) {
+  .glossary { padding: 12px 10px 10px }
+  .glossary .tip { display: none }
+  .glossary .line { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px }
+  .glossary .what { grid-column: 1 / -1 }
+  .glossary .term, .glossary .add, .glossary-alert { padding-inline: 14px }
+  .glossary .add { grid-template-columns: 1fr }
+  .glossary .search { max-width: none }
+  .glossary .tabs { width: 100% }
+  .glossary .tabs button { flex: 1; padding: 0 6px }
+  .glossary .count { flex: 1; width: auto }
+}

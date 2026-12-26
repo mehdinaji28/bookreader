@@ -25,6 +25,34 @@ class VersionRequest(BaseModel):
     revision: int
     text: str = ""
 
+
+class TermRequest(BaseModel):
+    source: str
+    target: str
+    target_lang: str = "fa"
+    state: Literal["candidate", "approved", "rejected"] = "approved"
+
+
+class TermScan(BaseModel):
+    target_lang: str = "fa"
+
+
+class TermSuggest(BaseModel):
+    target_lang: str = "fa"
+    model: str | None = None  # None: DEFAULT_MODEL from backend/.env
+
+
+class TermTranslate(TermSuggest):
+    source: str
+    text: str = ""  # the paragraph the term was selected in
+
+
+class TermChange(BaseModel):
+    action: Literal["approve", "save", "reject", "restore"]
+    revision: StrictInt
+    target: str | None = None
+
+
 class TranslateRequest(BaseModel):
     text: str
     source_lang: str = "auto"

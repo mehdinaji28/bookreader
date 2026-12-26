@@ -44,6 +44,10 @@ class ParagraphIndex:
             self._visited.update(range(1, total_pages + 1))
 
     @property
+    def closed(self):
+        return self._closed
+
+    @property
     def complete(self):
         return len(self._visited) == self.total_pages
 

@@ -8,6 +8,7 @@ import httpx
 from fastapi.concurrency import run_in_threadpool
 
 from . import ollama_service as ollama
+from .glossary import select_terms
 from .markers import restore_markers
 from .paragraph_prompt import PROMPT_VERSION, select_context
 from .table_translation import translate_table
@@ -54,8 +55,9 @@ def join_partial(prefix, suffix):
 
 
 class ParagraphTranslation:
-    def __init__(self, index, manager):
+    def __init__(self, index, manager, glossary):
         self.index = index
+        self.glossary = glossary
         self.manager = manager
         self.repo = manager.repository
         self.jobs = {}
@@ -83,8 +85,10 @@ class ParagraphTranslation:
         return result
 
     async def _generate(self, p, key, req):
+        terms = await run_in_threadpool(self.glossary.read, key.language)
         if p.kind == "table":
-            return await translate_table(p.cells, key.language, req.model, req.background)
+            return await translate_table(p.cells, key.language, req.model, req.background, terms)
+        terms = select_terms(p.text, terms)
         active = await run_in_threadpool(self.repo.read, key)
         draft = active.partial if req.action == "resume" else ""
         options = ollama.generation_options()
@@ -96,6 +100,9 @@ class ParagraphTranslation:
             if (previous.get("prompt") != PROMPT_VERSION or previous.get("options") != options
                     or previous.get("model") != model):
                 raise ValueError("مدل یا تنظیمات تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
+            # One paragraph never mixes the old and the new translation of a term.
+            if previous.get("glossary", {}) != terms:
+                raise ValueError("واژه‌نامهٔ این بند تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
         elif active.partial:
             await run_in_threadpool(self.repo.checkpoint, key, "", None, active.revision)
         prefix = resume_prefix(draft)
@@ -109,12 +116,14 @@ class ParagraphTranslation:
 
         async def checkpoint():
             attempt = {"model": usage.model or model, "prompt": PROMPT_VERSION, "options": options}
+            if terms:
+                attempt["glossary"] = terms
             await run_in_threadpool(self.repo.checkpoint, key, current, attempt, active.revision)
 
         try:
             async for token in ollama.stream_translate(
                 p.text, key.language, model, before, after, prefix,
-                usage=usage, paragraph=True, background=req.background
+                usage=usage, paragraph=True, background=req.background, glossary=terms
             ):
                 suffix += token
                 current = join_partial(prefix, suffix)
@@ -244,8 +253,9 @@ class ParagraphTranslation:
 
     async def _refine(self, p, req, draft, disconnected):
         model = await ollama._resolve_model(req.model)
+        terms = select_terms(p.text, await run_in_threadpool(self.glossary.read, req.target_lang))
         task = asyncio.create_task(ollama.refine_translation(
-            p.text, draft, req.target_lang, model, strict=True))
+            p.text, draft, req.target_lang, model, strict=True, glossary=terms))
         self.refinements.add(task)
         try:
             while not task.done():
