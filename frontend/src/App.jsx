@@ -256,10 +256,11 @@ export default function App() {
       return;
     }
     if (!await settleEdits(edits, file)) return;
+    let stateProblem = '';
     try {
       setUploading(true);
       setError('');
-      const stateProblem = await saveState();
+      stateProblem = await saveState();
       const info = file ? await uploadFile(file, book?.document_id) : await openBook(book.document_id);
       if (docId) releaseDocument(docId);
       setError(stateProblem);
@@ -275,8 +276,9 @@ export default function App() {
       setSourceView('image');
       if (info.file_type === 'pdf') setReadingMode('side');
     } catch (err) {
-      if (err.response?.status === 410) setMissing(book);
-      else setError(errorMessage(err));
+      const missingFile = err.response?.status === 410;
+      if (missingFile) setMissing(book);
+      setError([stateProblem, !missingFile && errorMessage(err)].filter(Boolean).join(' '));
       if (err.response?.status === 404) setRefresh(n => n + 1);
     } finally {
       setUploading(false);

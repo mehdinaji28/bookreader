@@ -21,6 +21,7 @@ NAMES = ["نامشخص"] + [name for name, _ in SUBJECTS.values()]
 KEYS = [None] + list(SUBJECTS)
 MENU = "document.querySelector('header [role=menu]')"
 OPENER = "document.querySelector('header [aria-haspopup=menu][title]')"
+BAR = "[role=alert]:not(header *)"  # the menu has alerts of its own
 SAVED = "ذخیره شد. از ترجمهٔ بعدی به کار می‌رود و ترجمه‌های آماده عوض نمی‌شوند."
 IDLE = "مدل معنای هر واژه را متناسب با این موضوع انتخاب می‌کند. ترجمه‌های آماده عوض نمی‌شوند."
 
@@ -325,6 +326,36 @@ def saving(ws, url, path):
     b.says(SAVED, "header [role=menu]")
     print("the message says what was really saved OK", flush=True)
 
+    # The database has the new subject, but the page could not learn it: the old one, which
+    # still has the check mark, must be sent again. In the list and in the error bar.
+    for new, in_list in (("history", True), ("economics", False)):
+        lost.append(1)
+        replies.update({"/subject": "gate", "/info": 503})
+        b.pick(new)
+        if not in_list:
+            b.closed()
+        del replies["/subject"]
+        b.says(f"ذخیرهٔ موضوع «{NAMES[KEYS.index(new)]}» تأیید نشد")
+        assert b.stored() == new
+        lost.clear()
+        replies.clear()
+        if in_list:
+            b.closed()
+        else:
+            b.js("document.querySelector('[role=alert] button').click()")
+        b.subjects()
+        b.says(IDLE, "header [role=menu]")
+        b.chosen("ai")
+        posted.clear()
+        b.pick("ai")
+        b.says(SAVED, "header [role=menu]")
+        b.under_title("ai")
+        assert b.stored() == "ai" and posted == ["ai"], posted
+        b.pick("ai")  # the server has confirmed it, so there is nothing to send
+        time.sleep(.2)
+        assert posted == ["ai"], posted
+    print("a save with an unknown result OK", flush=True)
+
     # Several quick picks: the last one wins, on the page and in the database.
     posted.clear()
     replies["/subject"] = "gate"
@@ -406,6 +437,36 @@ def exits(ws, url, path):
         b.from_library()
         b.under_title(last)
     print("library button and side navigation OK", flush=True)
+
+    # The new document cannot be opened: the book stays, with every message that is true.
+    for new, save_fails in (("medicine", False), ("history", True)):
+        start(new)
+        replies["/upload"] = 500
+        b.choose(TEST_DOCS / "sample.docx")
+        time.sleep(.3)
+        if save_fails:
+            replies["/subject"] = 503
+        else:
+            del replies["/subject"]
+        b.says("test-failure", BAR)
+        if save_fails:
+            b.says("موضوع «تاریخ» ذخیره نشد. موضوع کتاب همان «پزشکی و سلامت» است. test-failure", BAR)
+        else:
+            b.silent("ذخیره نشد")
+        b.check(f"{OPENER}?.innerText.includes('sample.pdf') && !!document.querySelector('[data-pid]')")
+        b.closed()
+        b.under_title("medicine")
+        assert b.stored() == "medicine"
+        replies.clear()
+        b.js(f"document.querySelector('{BAR} button').click()")
+    # The reading position goes the same way.
+    replies.update({"/position": 503, "/upload": 500})
+    b.click("[data-pid]", 1)
+    b.choose(TEST_DOCS / "sample.docx")
+    b.says("آخرین موقعیت مطالعه ثبت نشد: test-failure test-failure", BAR)
+    replies.clear()
+    b.js(f"document.querySelector('{BAR} button').click()")
+    print("a new document that cannot be opened OK", flush=True)
 
     start("history")
     b.choose(TEST_DOCS / "sample.docx")
