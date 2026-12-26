@@ -5,6 +5,7 @@ import SideNav from './components/SideNav';
 import { fileProblem } from './lib/fileProblem';
 import Library from './components/Library';
 import ParagraphReader from './components/ParagraphReader';
+import Glossary from './components/Glossary';
 import PagePill from './components/PagePill';
 import Segmented from './components/Segmented';
 import TextSettings from './components/TextSettings';
@@ -77,6 +78,11 @@ export default function App() {
   const fileInputRef = useRef(null);
 
   const reader = useRef(null);
+  const glossary = useRef(null);
+  // Both sections stay mounted, so work and unsaved edits survive a visit to the other one.
+  const [section, setSection] = useState('reading'); // 'reading' | 'glossary'
+  const [suggesting, setSuggesting] = useState(false); // the model writes glossary suggestions
+  const hasUnsavedEdits = () => [reader, glossary].some((part) => part.current?.hasUnsavedEdits());
   const totalPages = docInfo?.total_pages || 0;
 
   // ─── Chat ────────────────────────────────────────────────
@@ -172,7 +178,7 @@ export default function App() {
   const warming = useWarmup({
     docId,
     model: modelStatus === 'ready' ? selectedModel : '',
-    idle: !working,
+    idle: !working && !suggesting,
     onError: (err) => setError('مدل در حافظه بارگذاری نشد: ' + errorMessage(err)),
   });
   if (warming) modelStatus = 'preparing';
@@ -192,7 +198,7 @@ export default function App() {
   useEffect(() => {
     if (!docId) return;
     const warn = event => {
-      if (!reader.current?.hasUnsavedEdits()) return;
+      if (![reader, glossary].some((part) => part.current?.hasUnsavedEdits())) return;
       event.preventDefault();
       event.returnValue = true;
     };
@@ -208,7 +214,7 @@ export default function App() {
   // Both ways out of a book (the library, or `file` replacing it) ask here first.
   // `edits` is the user's answer: 'save' or 'discard'. False means stay in the book.
   const settleEdits = async (edits, file) => {
-    if (!edits && reader.current?.hasUnsavedEdits()) {
+    if (!edits && hasUnsavedEdits()) {
       setLeaving({ file });
       return false;
     }
@@ -217,6 +223,7 @@ export default function App() {
       setLeaving({ file });
       try {
         await reader.current?.saveEdits();
+        await glossary.current?.saveEdits();
       } catch (err) {
         setLeaving({ file, error: 'ویرایش ذخیره نشد: ' + errorMessage(err) });
         setUploading(false);
@@ -253,6 +260,7 @@ export default function App() {
       if (docId) releaseDocument(docId);
       setError(positionProblem);
       setMissing(null);
+      setSection('reading');
       setDocId(info.document_id);
       setDocInfo({ ...info, deleteId: book?.document_id ?? info.document_id });
       setPageError('');
@@ -336,6 +344,12 @@ export default function App() {
     }
   };
 
+  const showSection = (name) => {
+    closeLookup();
+    setShortcuts(false);
+    setSection(name);
+  };
+
   // ─── Chat handlers ───────────────────────────────────────
 
   const closeLookup = () => {
@@ -393,7 +407,8 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!docId || uploading || confirmDelete || leaving || shortcuts) return;
+    // The keys belong to reading: T must not start a translation from the glossary.
+    if (!docId || section !== 'reading' || uploading || confirmDelete || leaving || shortcuts) return;
     const onKey = (event) => {
       if (document.querySelector('[role="alertdialog"]')) return;
       if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey) return;
@@ -424,15 +439,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  const chatVisible = chatOpen && section === 'reading';
+
   return (
     <div
       className="h-dvh flex flex-col bg-page text-ink font-sans select-none"
       style={textSettingsStyle(textSettings)}
     >
-      <div inert={uploading || Boolean(docId && narrow && chatOpen)}>
+      <div inert={uploading || Boolean(docId && narrow && chatVisible)}>
         <AppHeader
           docInfo={docInfo}
           currentPage={currentPage}
+          section={section}
+          onSection={showSection}
           onLibrary={() => returnToLibrary()}
           onOpenNew={() => pickFile()}
           onDelete={() => askDelete(docInfo)}
@@ -470,9 +489,9 @@ export default function App() {
 
       {docInfo ? (
         <div inert={uploading} className="flex-1 flex min-h-0">
-          <SideNav current="reading" onLibrary={() => returnToLibrary()} />
+          <SideNav current={section} onLibrary={() => returnToLibrary()} onSection={showSection} />
 
-          <main inert={narrow && chatOpen} className="@container flex-1 min-w-0 flex flex-col px-5 max-sm:px-2.5 pt-2.5 pb-3 overflow-auto">
+          <main hidden={section !== 'reading'} inert={narrow && chatVisible} className="@container flex-1 min-w-0 flex flex-col px-5 max-sm:px-2.5 pt-2.5 pb-3 overflow-auto">
             <ParagraphReader
               key={docId} ref={reader} docId={docId} page={currentPage} pdf={docInfo.file_type === 'pdf'}
               initialParagraph={currentPage === docInfo.last_page ? docInfo.last_paragraph_id : null}
@@ -519,6 +538,12 @@ export default function App() {
             />
           </main>
 
+          <Glossary
+            key={'glossary-' + docId} ref={glossary} docId={docId} visible={section === 'glossary'}
+            language={targetLang} languageLabel={languages[targetLang]?.name?.split(' (')[0] || targetLang}
+            model={selectedModel} onSuggesting={setSuggesting}
+          />
+
           {lookup && (
             <QuickLook lookup={lookup} onClose={closeLookup}
               onRetry={() => handleTextSelect(lookup.text)}
@@ -531,7 +556,7 @@ export default function App() {
           {shortcuts && <ShortcutsDialog onClose={() => setShortcuts(false)} />}
           <ChatDrawer
             key={docId}
-            open={chatOpen}
+            open={chatVisible}
             onClose={() => setChatOpen(false)}
             selectedText={selectedText}
             onClearSelectedText={() => setSelectedText('')}

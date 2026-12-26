@@ -123,7 +123,7 @@ def exercise(ws, url, path):
     def remove(confirm):
         js("document.querySelector('button[title*=حذف]').click()")
         check("!!document.querySelector('[role=menuitem]')")
-        js("document.querySelectorAll('[role=menuitem]')[1].click()")
+        js("Array.from(document.querySelectorAll('[role=menuitem]')).at(-1).click()")
         check("document.querySelector('[role=alertdialog]')?.innerText.includes('پیشرفت')")
         js(f"document.querySelectorAll('[role=alertdialog] button')[{0 if confirm else 1}].click()")
 

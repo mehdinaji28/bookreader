@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { FiChevronDown } from 'react-icons/fi';
 import { fa, useDismiss } from '../lib/ui';
 
-// The document title in the header; it opens the document menu
-// (open a new document, delete this one). Recent documents come with `library`.
-export default function DocumentMenu({ docInfo, currentPage, onOpenNew, onDelete }) {
+// The document title in the header; it opens the document menu: the sections of the book
+// (the side navigation is hidden in a narrow window), a new document, delete this one.
+export default function DocumentMenu({ docInfo, currentPage, section, onSection, onOpenNew, onDelete }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
   const buttonRef = useRef(null);
@@ -18,6 +18,13 @@ export default function DocumentMenu({ docInfo, currentPage, onOpenNew, onDelete
     if (open) itemsRef.current[0]?.focus();
   }, [open]);
 
+  const items = [
+    { label: 'خواندن', action: () => onSection('reading'), current: section === 'reading' },
+    { label: 'واژه‌نامهٔ این کتاب', action: () => onSection('glossary'), current: section === 'glossary' },
+    { label: 'باز کردن سند تازه…', action: onOpenNew },
+    { label: 'حذف این سند…', action: onDelete, tone: 'text-danger-strong hover:bg-sunken focus:bg-sunken' },
+  ];
+
   const run = (action) => {
     setOpen(false);
     buttonRef.current?.focus();
@@ -25,14 +32,14 @@ export default function DocumentMenu({ docInfo, currentPage, onOpenNew, onDelete
   };
 
   const onMenuKey = (e) => {
-    const items = itemsRef.current.filter(Boolean);
-    const i = items.indexOf(document.activeElement);
+    const buttons = itemsRef.current.filter(Boolean);
+    const i = buttons.indexOf(document.activeElement);
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      items[(i + 1) % items.length]?.focus();
+      buttons[(i + 1) % buttons.length]?.focus();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      items[(i - 1 + items.length) % items.length]?.focus();
+      buttons[(i - 1 + buttons.length) % buttons.length]?.focus();
     } else if (e.key === 'Escape') {
       buttonRef.current?.focus();
     } else if (e.key === 'Tab') {
@@ -47,7 +54,7 @@ export default function DocumentMenu({ docInfo, currentPage, onOpenNew, onDelete
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        title="سند تازه، حذف"
+        title="بخش‌های کتاب، سند تازه، حذف"
         onClick={() => setOpen((o) => !o)}
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown' && !open) {
@@ -75,29 +82,24 @@ export default function DocumentMenu({ docInfo, currentPage, onOpenNew, onDelete
           onKeyDown={onMenuKey}
           className="absolute top-full mt-2 right-0 z-30 w-64 flex flex-col bg-surface border border-line-strong rounded-[14px] shadow-pop p-1.5"
         >
-          <button
-            ref={(el) => {
-              itemsRef.current[0] = el;
-            }}
-            role="menuitem"
-            type="button"
-            onClick={() => run(onOpenNew)}
-            className="text-right h-10 px-3 rounded-lg text-[13.5px] font-semibold text-ink hover:bg-sunken focus:bg-sunken"
-          >
-            باز کردن سند تازه…
-          </button>
-          <div className="border-t border-line-soft my-1.5" role="separator" />
-          <button
-            ref={(el) => {
-              itemsRef.current[1] = el;
-            }}
-            role="menuitem"
-            type="button"
-            onClick={() => run(onDelete)}
-            className="text-right h-10 px-3 rounded-lg text-[13px] text-danger-strong hover:bg-sunken focus:bg-sunken"
-          >
-            حذف این سند…
-          </button>
+          {items.map(({ label, action, current, tone }, i) => (
+            <Fragment key={label}>
+              {tone && <div className="border-t border-line-soft my-1.5" role="separator" />}
+              <button
+                ref={(el) => {
+                  itemsRef.current[i] = el;
+                }}
+                role="menuitem"
+                type="button"
+                aria-current={current ? 'page' : undefined}
+                onClick={() => run(action)}
+                className={`text-right min-h-11 px-3 py-1 rounded-lg text-[13.5px] ${tone || (current
+                  ? 'bg-accent-soft text-accent font-semibold' : 'text-ink hover:bg-sunken focus:bg-sunken')}`}
+              >
+                {label}
+              </button>
+            </Fragment>
+          ))}
         </div>
       )}
     </div>

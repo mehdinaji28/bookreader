@@ -1,11 +1,11 @@
 import { FiBarChart2, FiBook, FiBookOpen, FiSliders, FiType } from 'react-icons/fi';
 
-// The app's sections. "library" and "reading" exist today; each later idea turns
-// its item on (glossary, translation-eval for the lab, settings).
+// The app's sections. Each later idea turns its item on (translation-eval for the lab,
+// settings).
 const ITEMS = [
   { id: 'library', label: 'کتابخانه', Icon: FiBook, ready: true },
   { id: 'reading', label: 'خواندن', Icon: FiBookOpen, ready: true },
-  { id: 'glossary', label: 'واژه‌نامه', Icon: FiType },
+  { id: 'glossary', label: 'واژه‌نامه', Icon: FiType, ready: true },
   { id: 'lab', label: 'آزمایشگاه', Icon: FiBarChart2 },
   { id: 'settings', label: 'تنظیمات', Icon: FiSliders, bottom: true },
 ];
@@ -45,7 +45,7 @@ function NavItem({ item, current, onClick }) {
   );
 }
 
-export default function SideNav({ current = 'reading', onLibrary }) {
+export default function SideNav({ current, onLibrary, onSection }) {
   return (
     <nav
       aria-label="بخش‌های برنامه"
@@ -53,7 +53,7 @@ export default function SideNav({ current = 'reading', onLibrary }) {
     >
       {ITEMS.filter((i) => !i.bottom).map((item) => (
         <NavItem key={item.id} item={item} current={item.id === current}
-          onClick={item.id === 'library' ? onLibrary : undefined} />
+          onClick={item.id === 'library' ? onLibrary : () => onSection(item.id)} />
       ))}
       <span className="flex-1" />
       {ITEMS.filter((i) => i.bottom).map((item) => (
