@@ -36,17 +36,14 @@ export default function useSubject(docId, initial) {
       message = '';
       try {
         job.saved = (await setSubject(job.docId, key)).subject;
-        job.unsure = false;
       } catch (err) {
         // The request may have reached the database all the same, so ask what is there now.
         try {
           job.saved = (await getDocumentInfo(job.docId)).subject;
-          job.unsure = false;
           if (job.saved !== key) {
             message = `موضوع «${nameOf(key)}» ذخیره نشد. موضوع کتاب همان «${nameOf(job.saved)}» است.`;
           }
         } catch {
-          job.unsure = true; // `saved` may be out of date until the server answers again
           message = `ذخیرهٔ موضوع «${nameOf(key)}» تأیید نشد: ${errorMessage(err)}`;
         }
       }
@@ -61,7 +58,8 @@ export default function useSubject(docId, initial) {
   function pick(key) {
     let job = current.current;
     if (job?.docId !== docId) job = current.current = { docId, saved, running: null };
-    if (!job.running && !job.unsure && status !== 'error' && key === job.saved) return;
+    // Sent even if it is the one shown here: another window may have changed it since, or the
+    // result of the last save may be unknown.
     job.wanted = key;
     setState({ docId, saved: job.saved, wanted: key, status: 'saving', message: '' });
     job.running ??= save(job);

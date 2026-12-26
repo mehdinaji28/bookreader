@@ -121,9 +121,10 @@ def pick(ws, url, path):
     b.chosen("psychology")
     b.under_title("psychology")
     assert b.stored() == "psychology" and posted == ["psychology"]
-    b.pick("psychology")  # nothing to save
-    time.sleep(.2)
-    assert posted == ["psychology"]
+    b.pick("psychology")  # sent again: another window may have changed it
+    wait(lambda: posted == ["psychology"] * 2)
+    b.says(SAVED, "header [role=menu]")
+    b.chosen("psychology")
     b.press("موضوع کتاب، برگشت به منوی سند", MENU)
     b.check(f"{MENU}.innerText.includes('روان‌شناسی') && document.activeElement.ariaHasPopup === 'menu'")
     b.subjects()
@@ -187,6 +188,7 @@ def pick(ws, url, path):
     b.under_title(None)
     assert (b.stored(), b.stored("sample.docx")) == ("history", None)
     print("a subject stays with its book OK", flush=True)
+    arrows(b, url)
 
 
 # Values of the approved artboard project/SubjectPage.dc.html.
@@ -251,6 +253,39 @@ def look(ws, url, path):
             b.shot(f"error-{'dark' if dark else 'light'}-{width}-{height}")
     replies.clear()
     print("the approved look, both themes and every width OK", flush=True)
+
+
+def arrows(b, url):
+    """The arrow keys move in the menu and never turn the page of the book. Needs two pages."""
+    b.send("Page.navigate", url=url)
+    time.sleep(.35)
+    b.check("!!document.querySelector('input[type=file]')")
+    b.choose(TEST_DOCS / "sample-2pages.pdf")
+
+    def at(page):
+        time.sleep(.3)  # a page that turns by mistake needs a moment
+        b.check(f"{OPENER}?.innerText.includes('صفحهٔ {page} از ۲') && !!document.querySelector('[data-pid]')")
+
+    for page in "۱۲":
+        at(page)
+        b.menu()
+        b.js(f"{MENU}.querySelector('[aria-haspopup]').focus()")
+        b.key("ArrowLeft")
+        b.check(f"{MENU}?.ariaLabel === 'موضوع کتاب'")
+        at(page)
+        b.key("ArrowLeft")  # does nothing in the list
+        at(page)
+        b.key("ArrowRight")
+        b.check(f"{MENU}?.ariaLabel === 'سند' && document.activeElement.ariaHasPopup === 'menu'")
+        at(page)
+        b.key("ArrowRight")  # does nothing in the menu
+        at(page)
+        b.closed()
+        # Without the menu the same keys turn the page.
+        b.js("document.activeElement.blur()")
+        b.key("ArrowLeft" if page == "۱" else "ArrowRight")
+        at("۲" if page == "۱" else "۱")
+    print("arrow keys in the menu OK", flush=True)
 
 
 def saving(ws, url, path):
@@ -351,10 +386,41 @@ def saving(ws, url, path):
         b.says(SAVED, "header [role=menu]")
         b.under_title("ai")
         assert b.stored() == "ai" and posted == ["ai"], posted
-        b.pick("ai")  # the server has confirmed it, so there is nothing to send
-        time.sleep(.2)
-        assert posted == ["ai"], posted
     print("a save with an unknown result OK", flush=True)
+
+    # Another window of the book changed the subject. This one still shows `ai` with a check mark.
+    elsewhere = next(iter(main.documents.values()))["storage"].set_subject
+    elsewhere("history")
+    b.under_title("ai")
+    posted.clear()
+    b.pick("ai")
+    b.says(SAVED, "header [role=menu]")
+    wait(lambda: b.stored() == "ai" and posted == ["ai"])
+    b.under_title("ai")
+    # Slow, and clicked twice: one request is enough.
+    elsewhere("history")
+    posted.clear()
+    replies["/subject"] = "gate"
+    b.pick("ai")
+    b.pick("ai")
+    b.says("در حال ذخیره…", "header [role=menu]")
+    assert b.stored() == "history"
+    replies.clear()
+    b.says(SAVED, "header [role=menu]")
+    assert b.stored() == "ai" and posted == ["ai"], posted
+    # Failed: the page shows what the book really has now.
+    elsewhere("history")
+    replies["/subject"] = 503
+    b.pick("ai")
+    b.says("موضوع «هوش مصنوعی و کامپیوتر» ذخیره نشد. موضوع کتاب همان «تاریخ» است.", "header [role=alert]")
+    b.chosen("history")
+    b.under_title("history")
+    replies.clear()
+    b.press("تلاش دوباره", MENU)
+    b.says(SAVED, "header [role=menu]")
+    b.under_title("ai")
+    assert b.stored() == "ai"
+    print("a subject changed in another window OK", flush=True)
 
     # Several quick picks: the last one wins, on the page and in the database.
     posted.clear()

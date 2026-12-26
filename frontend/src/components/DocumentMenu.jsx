@@ -65,8 +65,11 @@ export default function DocumentMenu({
     } else if (e.key === 'Tab') {
       show('');
     } else if (e.key === 'ArrowLeft' && document.activeElement.ariaHasPopup) {
+      // The button goes away before the page shortcuts look where the key was pressed.
+      e.preventDefault();
       show('subject');
     } else if (e.key === 'ArrowRight' && view === 'subject') {
+      e.preventDefault();
       show('main');
     }
   };
