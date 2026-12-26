@@ -17,6 +17,7 @@ import ShortcutsDialog from './components/ShortcutsDialog';
 import ErrorBar from './components/ErrorBar';
 import ConfirmDialog from './components/ConfirmDialog';
 import { useStoredState } from './lib/ui';
+import useSubject from './lib/useSubject';
 import useWarmup from './lib/useWarmup';
 import {
   uploadFile,
@@ -77,6 +78,9 @@ export default function App() {
   const [refresh, setRefresh] = useState(0);
   const recovery = useRef(null);
   const fileInputRef = useRef(null);
+
+  const subject = useSubject(docId, docInfo?.subject);
+  const savingSubject = subject.status === 'saving';
 
   const reader = useRef(null);
   const glossary = useRef(null);
@@ -195,17 +199,18 @@ export default function App() {
     return () => window.removeEventListener('pagehide', release);
   }, [docId]);
 
-  // The browser's own warning before a tab with unsaved edits closes or reloads.
+  // The browser's own warning before a tab with unsaved edits, or with a subject that is
+  // still on its way, closes or reloads.
   useEffect(() => {
     if (!docId) return;
     const warn = event => {
-      if (![reader, glossary].some((part) => part.current?.hasUnsavedEdits())) return;
+      if (!savingSubject && ![reader, glossary].some((part) => part.current?.hasUnsavedEdits())) return;
       event.preventDefault();
       event.returnValue = true;
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [docId]);
+  }, [docId, savingSubject]);
 
   const pickFile = (book = null) => {
     recovery.current = book;
@@ -235,14 +240,12 @@ export default function App() {
     return true;
   };
 
-  // The position is a convenience: a failure is reported but never blocks leaving.
-  const savePosition = async () => {
-    try {
-      await reader.current?.flushPosition();
-      return '';
-    } catch (err) {
-      return 'آخرین موقعیت مطالعه ثبت نشد: ' + errorMessage(err);
-    }
+  // The position and the subject of the book: a failure is reported but never blocks leaving.
+  const saveState = async () => {
+    const position = reader.current?.flushPosition()
+      .catch((err) => 'آخرین موقعیت مطالعه ثبت نشد: ' + errorMessage(err));
+    const problems = await Promise.all([position, subject.flush()]);
+    return problems.filter((problem) => typeof problem === 'string' && problem).join(' ');
   };
 
   const enterBook = async (file, book, edits) => {
@@ -253,13 +256,14 @@ export default function App() {
       return;
     }
     if (!await settleEdits(edits, file)) return;
+    let stateProblem = '';
     try {
       setUploading(true);
       setError('');
-      const positionProblem = await savePosition();
+      stateProblem = await saveState();
       const info = file ? await uploadFile(file, book?.document_id) : await openBook(book.document_id);
       if (docId) releaseDocument(docId);
-      setError(positionProblem);
+      setError(stateProblem);
       setMissing(null);
       setSection('reading');
       setDocId(info.document_id);
@@ -272,8 +276,9 @@ export default function App() {
       setSourceView('image');
       if (info.file_type === 'pdf') setReadingMode('side');
     } catch (err) {
-      if (err.response?.status === 410) setMissing(book);
-      else setError(errorMessage(err));
+      const missingFile = err.response?.status === 410;
+      if (missingFile) setMissing(book);
+      setError([stateProblem, !missingFile && errorMessage(err)].filter(Boolean).join(' '));
       if (err.response?.status === 404) setRefresh(n => n + 1);
     } finally {
       setUploading(false);
@@ -296,11 +301,11 @@ export default function App() {
     if (uploading) return;
     if (!await settleEdits(edits)) return;
     setUploading(true);
-    const positionProblem = await savePosition();
+    const stateProblem = await saveState();
     // Not awaited: the server may first finish a translation another window shares.
     releaseDocument(docId);
     closeDocument();
-    setError(positionProblem);
+    setError(stateProblem);
     setUploading(false);
   };
 
@@ -465,6 +470,11 @@ export default function App() {
           currentPage={currentPage}
           section={section}
           onSection={showSection}
+          subject={subject}
+          onSubjectError={(message) => {
+            setError(message);
+            subject.settle();
+          }}
           onLibrary={() => returnToLibrary()}
           onOpenNew={() => pickFile()}
           onDelete={() => askDelete(docInfo)}

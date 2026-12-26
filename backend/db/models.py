@@ -17,6 +17,7 @@ class Book(Base):
     name: Mapped[str]
     format: Mapped[str]
     opened_at: Mapped[datetime] = mapped_column(server_default=func.current_timestamp())
+    subject: Mapped[str | None]  # a key of services/subjects.py, None: not chosen
 
 
 class Upload(Base):

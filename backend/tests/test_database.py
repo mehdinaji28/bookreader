@@ -30,15 +30,17 @@ def test_sqlalchemy_session_rollback(tmp_path):
 
 def test_alembic_initial_schema(tmp_path):
     from db.engine import Database, StorageError
-    from db.models import Book
+    from sqlalchemy import text
     db = Database(tmp_path / "new.sqlite3")
     db.upgrade("0001")
     db.upgrade("0001")
+    # Not through the model: it already has the columns of later versions.
+    add = text("insert into books(fingerprint,name,format) values('abc','A','pdf')")
     with db.session(write=True) as session:
-        session.add(Book(fingerprint="abc", name="A", format="pdf"))
+        session.execute(add)
     with pytest.raises(StorageError):
         with db.session(write=True) as session:
-            session.add(Book(fingerprint="abc", name="B", format="pdf"))
+            session.execute(add)
     db.close()
 
 

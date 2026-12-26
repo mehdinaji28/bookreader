@@ -44,6 +44,21 @@ class DocumentStore:
             # A failed position read must roll back this upload and any book updates.
             return store, store._position(session, fingerprint, summary=True)
 
+    def book(self, session):
+        # Book ids are reused after a deletion, structure ids are not.
+        structure = session.get(Structure, self.structure_id)
+        if not structure or structure.book_id != self.book_id:
+            raise ValueError("سند حذف شده است.")
+        return session.get(Book, self.book_id)
+
+    def subject(self):
+        with self.db.session() as session:
+            return self.book(session).subject
+
+    def set_subject(self, key):
+        with self.db.session(write=True) as session:
+            self.book(session).subject = key
+
     def origin(self, paragraph_id):
         with self.db.session() as session:
             page = session.scalar(select(Piece.page).filter_by(
@@ -119,6 +134,7 @@ class DocumentStore:
             count = session.scalar(select(func.count()).select_from(visited.subquery()))
             total = structure.total_pages
             return dict(last_page=page, last_paragraph_id=pid,
+                        subject=session.get(Book, structure.book_id).subject,
                         reading_percent=100 * count / total if total else None)
         pages = session.scalars(visited.order_by(Page.page)).all()
         return dict(fingerprint=fingerprint, pages=pages, last_page=page, last_paragraph=pid)

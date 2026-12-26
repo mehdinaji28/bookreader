@@ -7,6 +7,8 @@ export default function AppHeader({
   currentPage,
   section,
   onSection,
+  subject,
+  onSubjectError,
   onLibrary,
   onOpenNew,
   onDelete,
@@ -29,6 +31,8 @@ export default function AppHeader({
             currentPage={currentPage}
             section={section}
             onSection={onSection}
+            subject={subject}
+            onSubjectError={onSubjectError}
             onOpenNew={onOpenNew}
             onDelete={onDelete}
           />

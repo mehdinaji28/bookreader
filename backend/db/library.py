@@ -21,7 +21,7 @@ def list_books(db, language):
     with db.session() as session:
         for book, key, structure in session.execute(query):
             item = dict(book_id=book.id, document_id=key, filename=book.name, file_type=book.format,
-                        opened_at=book.opened_at, total_pages=None, translation_percent=None)
+                        opened_at=book.opened_at, subject=book.subject, total_pages=None, translation_percent=None)
             if structure:
                 store = DocumentStore(db, book.id, structure.id)
                 item.update(store._position(session, book.fingerprint, summary=True))

@@ -6,7 +6,7 @@ from sqlalchemy import select
 from services.glossary import Term, TermConflict, clean_source, clean_target, missing_terms, term_key
 from services.table_translation import same_numbers
 from .documents import DocumentStore
-from .models import Piece, StoredParagraph, Structure, Term as Row, Translation
+from .models import Piece, StoredParagraph, Term as Row, Translation
 
 DUPLICATE = "این اصطلاح از قبل در فهرست هست."
 CHANGED = "این اصطلاح در پنجرهٔ دیگری تغییر کرده است."
@@ -31,19 +31,13 @@ def _term(row):
 class Glossary:
     storage: DocumentStore
 
-    def _check_book(self, session):
-        # Book ids are reused after a deletion, structure ids are not.
-        structure = session.get(Structure, self.storage.structure_id)
-        if not structure or structure.book_id != self.storage.book_id:
-            raise ValueError("سند حذف شده است.")
-
     def _rows(self, language):
         return select(Row).filter_by(book_id=self.storage.book_id, target_language=language)
 
     def read(self, language):
         """All terms, the most frequent first. Terms without a count come last."""
         with self.storage.db.session() as session:
-            self._check_book(session)
+            self.storage.book(session)
             rows = session.scalars(self._rows(language).order_by(
                 Row.count.desc().nulls_last(), Row.first_page, Row.id))
             return [_term(row) for row in rows]
@@ -88,7 +82,7 @@ class Glossary:
         if state == "approved" and not target:
             raise ValueError(NO_TARGET)
         with self.storage.db.session(write=True) as session:
-            self._check_book(session)
+            self.storage.book(session)
             if found := session.scalar(self._rows(language).filter_by(key=term_key(source))):
                 raise TermConflict(DUPLICATE, _term(found))
             row = Row(book_id=self.storage.book_id, target_language=language, source=source,
@@ -103,7 +97,7 @@ class Glossary:
         if target is not None:
             target = clean_target(target)
         with self.storage.db.session(write=True) as session:
-            self._check_book(session)
+            self.storage.book(session)
             row = session.get(Row, term_id)
             if not row or row.book_id != self.storage.book_id:
                 raise KeyError(term_id)
@@ -122,7 +116,7 @@ class Glossary:
     def kept(self, language):
         """Terms that another search must keep."""
         with self.storage.db.session() as session:
-            self._check_book(session)
+            self.storage.book(session)
             return [row.source for row in session.scalars(self._rows(language)) if not _untouched(row)]
 
     def save_scan(self, language, found):
@@ -132,7 +126,7 @@ class Glossary:
         Numbers do not change a revision: they never conflict with the user's work.
         """
         with self.storage.db.session(write=True) as session:
-            self._check_book(session)
+            self.storage.book(session)
             rows = {row.key: row for row in session.scalars(self._rows(language))}
             old = {key: row for key, row in rows.items() if _untouched(row)}
             waiting = sum(row.state == "candidate" for row in rows.values()) - len(old)
@@ -161,7 +155,7 @@ class Glossary:
         """Save (id, revision, translation) of the terms that are still as the model saw them."""
         saved = []
         with self.storage.db.session(write=True) as session:
-            self._check_book(session)
+            self.storage.book(session)
             for term_id, revision, target in suggestions:
                 row = session.get(Row, term_id)
                 if (row and row.book_id == self.storage.book_id and row.revision == revision

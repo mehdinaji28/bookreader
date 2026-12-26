@@ -57,7 +57,7 @@ async def held_scan(*args, original=main.scan_book):
                 yield event
 
 
-async def suggest(items, language, model, background=True):
+async def suggest(items, language, model, background=True, subject=None):
     """Like the real one: the request waits in the background queue and holds the only slot."""
     terms = [item["term"] for item in items.values()]
     async with model_queue.slot(background=background):
@@ -934,10 +934,10 @@ def suggestions(ws, url, path):
     suggested.clear()
     original = ollama_service.suggest_translations
 
-    async def fails_later(items, language, model):
+    async def fails_later(*args, **kwargs):
         if suggested:
             down.append(1)
-        return await original(items, language, model)
+        return await original(*args, **kwargs)
 
     ollama_service.suggest_translations = fails_later
     b.press("پیشنهاد معادل برای ۱۰ اصطلاح")

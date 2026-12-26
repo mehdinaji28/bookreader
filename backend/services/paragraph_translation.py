@@ -38,6 +38,11 @@ def resume_prefix(draft):
     return ""
 
 
+def _visible(text):
+    """Whether a reader would see anything of it: not only spaces, line breaks and direction marks."""
+    return any(c.isprintable() and not c.isspace() for c in text)
+
+
 def join_partial(prefix, suffix):
     # Some models replay the entire checkpoint before continuing.
     if prefix and prefix[-1].isspace():
@@ -86,8 +91,9 @@ class ParagraphTranslation:
 
     async def _generate(self, p, key, req):
         terms = await run_in_threadpool(self.glossary.read, key.language)
+        subject = await run_in_threadpool(self.glossary.storage.subject)
         if p.kind == "table":
-            return await translate_table(p.cells, key.language, req.model, req.background, terms)
+            return await translate_table(p.cells, key.language, req.model, req.background, terms, subject)
         terms = select_terms(p.text, terms)
         active = await run_in_threadpool(self.repo.read, key)
         draft = active.partial if req.action == "resume" else ""
@@ -100,9 +106,15 @@ class ParagraphTranslation:
             if (previous.get("prompt") != PROMPT_VERSION or previous.get("options") != options
                     or previous.get("model") != model):
                 raise ValueError("مدل یا تنظیمات تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
-            # One paragraph never mixes the old and the new translation of a term.
-            if previous.get("glossary", {}) != terms:
-                raise ValueError("واژه‌نامهٔ این بند تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
+            # One paragraph never mixes two subjects, or the old and the new translation of a term.
+            changed = ("موضوع کتاب" if previous.get("subject") != subject else
+                       "واژه‌نامهٔ این بند" if previous.get("glossary", {}) != terms else "")
+            if changed and req.paragraph_id is not None:
+                raise ValueError(f"{changed} تغییر کرده است. برای ترجمهٔ تازه «از اول» را بزنید.")
+            if changed:
+                # A page has no "start over" for one paragraph, so the page does it. The old draft
+                # stays in the database until the first visible text takes its place.
+                draft = ""
         elif active.partial:
             await run_in_threadpool(self.repo.checkpoint, key, "", None, active.revision)
         prefix = resume_prefix(draft)
@@ -118,25 +130,28 @@ class ParagraphTranslation:
             attempt = {"model": usage.model or model, "prompt": PROMPT_VERSION, "options": options}
             if terms:
                 attempt["glossary"] = terms
+            if subject:
+                attempt["subject"] = subject
             await run_in_threadpool(self.repo.checkpoint, key, current, attempt, active.revision)
 
         try:
             async for token in ollama.stream_translate(
                 p.text, key.language, model, before, after, prefix,
-                usage=usage, paragraph=True, background=req.background, glossary=terms
+                usage=usage, paragraph=True, background=req.background, glossary=terms,
+                subject=subject
             ):
                 suffix += token
                 current = join_partial(prefix, suffix)
                 if current == prefix:
                     continue
-                if current != last_saved and monotonic() - last_time >= 2:
+                if current != last_saved and monotonic() - last_time >= 2 and _visible(current):
                     await checkpoint()
                     last_time, last_saved = monotonic(), current
                 for listener in self.listeners.get(key, ()):
                     listener.send("token", text=token, partial=current)
             ollama.validate_generation(usage.done, usage.done_reason, current[len(prefix):])
         except (Exception, asyncio.CancelledError):
-            if current != prefix and current != last_saved:
+            if current != prefix and current != last_saved and _visible(current):
                 await checkpoint()
             raise
         return Version(restore_markers(p.text, current), model=usage.model, prompt_version=PROMPT_VERSION,
@@ -254,8 +269,10 @@ class ParagraphTranslation:
     async def _refine(self, p, req, draft, disconnected):
         model = await ollama._resolve_model(req.model)
         terms = select_terms(p.text, await run_in_threadpool(self.glossary.read, req.target_lang))
+        subject = await run_in_threadpool(self.glossary.storage.subject)
         task = asyncio.create_task(ollama.refine_translation(
-            p.text, draft, req.target_lang, model, strict=True, glossary=terms))
+            p.text, draft, req.target_lang, model, strict=True, glossary=terms,
+            subject=subject))
         self.refinements.add(task)
         try:
             while not task.done():
