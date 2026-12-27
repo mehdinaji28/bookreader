@@ -11,6 +11,10 @@ venv/
 .claude/
 CLAUDE.md
 
+# Plans and sample files: kept on this computer only
+/docs/
+/test_docs/
+
 # Uploaded books and generated data (never committed)
 uploads/
 backend/uploads/
