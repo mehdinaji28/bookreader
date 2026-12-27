@@ -12,22 +12,12 @@
 - پرسش و پاسخ دربارهٔ متن
 - ذخیرهٔ کتاب‌ها، ترجمه‌ها و آخرین صفحهٔ خوانده‌شده
 
-## نصب
+## نصب و اجرا
 
-پیش‌نیازها: Python 3.10، Node.js 22 و [Ollama](https://ollama.com)
+اول Python 3.12، Node.js 22 و [Ollama](https://ollama.com) را نصب کنید. هنگام نصب Python، گزینهٔ Add to PATH را بزنید.
 
-</div>
+بعد در ویندوز روی `run.bat` دو بار کلیک کنید. بار اول کتابخانه‌های لازم را خودش نصب می‌کند و اگر مدلی نداشته باشید، برای دانلود `gemma4` (حدود ۹٫۶ گیگابایت) از شما می‌پرسد. مدل را از بالای صفحه انتخاب کنید.
 
-```powershell
-python -m pip install -r backend/requirements.txt
-npm --prefix frontend install
-ollama pull gemma4
-```
-
-<div dir="rtl">
-
-## اجرا
-
-در ویندوز، `run.bat` برنامه را باز می‌کند و `stop.bat` آن را می‌بندد. بار اول، مدل `gemma4` را از بالای صفحه انتخاب کنید.
+برای بستن برنامه، `stop.bat` را بزنید.
 
 </div>
